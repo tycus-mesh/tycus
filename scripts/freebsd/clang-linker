@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec clang \
+    --target=x86_64-unknown-freebsd \
+    -fuse-ld=lld \
+    --sysroot="${FREEBSD_SYSROOT:?}" \
+    -L"${FREEBSD_SYSROOT}/lib" \
+    -L"${FREEBSD_SYSROOT}/usr/lib" \
+    -Wl,-rpath-link,"${FREEBSD_SYSROOT}/lib" \
+    -Wl,-rpath-link,"${FREEBSD_SYSROOT}/usr/lib" \
+    "$@"

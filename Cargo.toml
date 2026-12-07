@@ -1,0 +1,64 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+version = "0.2.0"
+# Core crates inherit MIT OR Apache-2.0; app-core and app-ffi override to AGPL-3.0-or-later.
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
+thiserror = "2"
+openmls = { version = "0.9.2", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_rust_crypto = { version = "0.6", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_basic_credential = { version = "0.6", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = { version = "0.6", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_sqlite_storage = "0.3"
+serde_json = "1"
+hmac = "0.12"
+data-encoding = "2"
+mls-rs = { version = "0.57", features = ["external_client"] }
+mls-rs-crypto-rustcrypto = "0.23"
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+# Paired with `rusqlite`'s `libsqlite3-sys` version (`links = "sqlite3"`).
+libsqlite3-sys = { version = "0.35", default-features = false }
+argon2 = "0.5"
+subtle = "2"
+zeroize = "1"
+rand = "0.9"
+rand_chacha = "0.9"
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+bzip2 = "0.6"
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "zeroize"] }
+# The radio pair key (Ed25519 to X25519, X25519 itself), and in tests
+# signatures that strict verification must refuse.
+curve25519-dalek = { version = "4", features = ["digest"] }
+hkdf = "0.12"
+ml-kem = { version = "0.3", default-features = false, features = ["getrandom", "zeroize"] }
+sha2 = "0.10"
+chacha20poly1305 = "0.10"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["std", "ring"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal", "fs"] }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+minicbor = { version = "2.3", features = ["derive", "alloc"] }
+rand_core06 = { package = "rand_core", version = "0.6", features = ["getrandom"] }
+# No libudev: port enumeration isn't used, and it keeps musl/OpenWrt builds simple.
+serialport = { version = "4.10", default-features = false }
+
+# Router builds (scripts/openwrt/build.sh): small, same panic behaviour as host.
+[profile.openwrt]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true

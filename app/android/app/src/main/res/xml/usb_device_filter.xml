@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- RNodes on USB that the app offers to open when plugged in. -->
+<resources>
+    <!-- RAK4631 (WisBlock, nRF52840): Adafruit's USB vendor id 0x239A,
+         product 0x8029, as `lsusb` shows the test radios. -->
+    <usb-device vendor-id="9114" product-id="32809" />
+</resources>

@@ -1,0 +1,79 @@
+# Fuzz targets for the wire decoders and stateful link/radio parsers
+# (cargo-fuzz, libFuzzer). See README.md.
+#
+# Its own workspace, like `sim/`: cargo-fuzz needs a nightly toolchain and
+# sanitizer flags, and nothing in the production workspace (repository root)
+# should need either to build or lint.
+[package]
+name = "tycus-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mesh-core = { path = "../crates/mesh-core" }
+mesh-link = { path = "../crates/mesh-link" }
+rnode = { path = "../crates/rnode", default-features = false }
+
+[[bin]]
+name = "net_message"
+path = "fuzz_targets/net_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_payloads"
+path = "fuzz_targets/net_payloads.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "link_frame"
+path = "fuzz_targets/link_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream_records"
+path = "fuzz_targets/stream_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "reassembly"
+path = "fuzz_targets/reassembly.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "arq"
+path = "fuzz_targets/arq.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rnode_kiss"
+path = "fuzz_targets/rnode_kiss.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rnode_session"
+path = "fuzz_targets/rnode_session.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,12 @@
+[package]
+name = "mlsrs-be"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bench-core = { path = "../core" }
+anyhow.workspace = true
+mls-rs.workspace = true
+mls-rs-crypto-rustcrypto.workspace = true

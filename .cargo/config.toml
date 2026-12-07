@@ -1,0 +1,10 @@
+[env]
+# The bundled SQLite (libsqlite3-sys) without the extensions rusqlite turns on
+# by default and nothing here uses: full-text search, R*Tree, dbstat, STAT4
+# (only read after an ANALYZE, which nothing runs), soundex, column metadata,
+# loadable extensions, the deprecated and shared-cache APIs, and the SQL JSON
+# functions. About 460 KB off the router binary.
+# Set for every build, not just the router's, so the host tests run the same
+# SQLite the router does: a query that needs one of these fails there first.
+# A dependency that needs one fails to link, or its SQL fails to prepare.
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX -USQLITE_ENABLE_COLUMN_METADATA -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_OMIT_JSON"

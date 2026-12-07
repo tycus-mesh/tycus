@@ -1,0 +1,11 @@
+[package]
+name = "link-sched"
+description = "Sans-IO transmission scheduler, one queue per neighbor: admission, priority, per-stream order, coalescing, retries and custody outcomes"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mesh-core = { path = "../mesh-core" }
+thiserror.workspace = true

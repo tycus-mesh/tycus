@@ -1,0 +1,37 @@
+[package]
+name = "app-core"
+description = "The node and the MLS chat inside an application's process: the facade a UI binds to"
+edition.workspace = true
+version.workspace = true
+license = "AGPL-3.0-or-later"
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+data-encoding.workspace = true
+identity = { path = "../identity" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+libc.workspace = true
+mesh-core = { path = "../mesh-core" }
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+# Without serial ports: a phone supplies its radio as a byte stream
+# (`lora app`, spec/app.md §8), and links no serial port library (IOKit on
+# iOS).
+node = { path = "../node", default-features = false, features = ["chat", "blobs", "backup", "at-rest"] }
+ogg = "0.9"
+rnode = { path = "../rnode", default-features = false }
+rusty-opus = "1"
+
+# A desktop (development) build also takes RNodes on serial ports.
+[target.'cfg(target_os = "linux")'.dependencies]
+node = { path = "../node", default-features = false, features = ["chat", "serial", "blobs", "backup", "at-rest"] }
+
+[dev-dependencies]
+node = { path = "../node", default-features = false, features = ["test-failpoints"] }
+node-testkit = { path = "../node-testkit" }
+tempfile.workspace = true

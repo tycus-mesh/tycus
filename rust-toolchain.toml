@@ -1,0 +1,12 @@
+# The one Rust this project builds and lints with, on a developer box and in
+# CI alike: clippy gains lints with every release, so an unpinned toolchain
+# turns a green commit red on the day the image is rebuilt.
+#
+# Keep it in step with `FROM rust:<version>-bookworm` in ci/Dockerfile: the
+# image bakes exactly this toolchain, so a bump here is a bump there plus an
+# image rebuild on the runner. rustup installs it on first use elsewhere.
+#
+# The OpenWrt cross-build names its own nightly (scripts/openwrt/build.sh).
+[toolchain]
+channel = "1.97.1"
+components = ["rustfmt", "clippy"]

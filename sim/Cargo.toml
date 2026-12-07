@@ -1,0 +1,60 @@
+# The simulator workspace: the discrete-event mesh simulator, the MLS
+# benchmarks and the simulator-vs-real-node equivalence tests.
+#
+# It is a separate workspace from the production one (repository root) so
+# that `mesh-core`'s `modelled` feature, which the simulator enables, is never
+# unified into a production build of `node` or into `node`'s own tests. The
+# production crates are path dependencies (`../crates/...`) and resolve their
+# inherited settings from the root workspace; this workspace never builds
+# them with anything but the features it asks for itself.
+#
+# `[workspace.package]` and `[workspace.dependencies]` duplicate the root
+# manifest's. Keep the versions identical.
+[workspace]
+resolver = "3"
+members = [
+    "crates/bench",
+    "crates/core",
+    "crates/equivalence",
+    "crates/mesh",
+    "crates/mlsrs-be",
+    "crates/net",
+    "crates/openmls-be",
+    "crates/rns",
+    "crates/store",
+]
+
+# Everything but `equivalence`, whose real-node tests need the production
+# binary: run those with `scripts/equivalence.sh`. (`--workspace` still
+# includes it, e.g. for clippy.)
+default-members = [
+    "crates/bench",
+    "crates/core",
+    "crates/mesh",
+    "crates/mlsrs-be",
+    "crates/net",
+    "crates/openmls-be",
+    "crates/rns",
+    "crates/store",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.2.0"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+openmls = { version = "0.9.2", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_rust_crypto = { version = "0.6", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_basic_credential = { version = "0.6", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = { version = "0.6", features = ["draft-ietf-mls-pq-ciphersuites"] }
+mls-rs = { version = "0.57", features = ["external_client"] }
+mls-rs-crypto-rustcrypto = "0.23"
+rusqlite = { version = "0.37", features = ["bundled"] }
+rand = "0.9"
+rand_chacha = "0.9"
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+bzip2 = "0.6"

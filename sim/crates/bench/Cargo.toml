@@ -1,0 +1,23 @@
+[package]
+name = "bench"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bench-core = { path = "../core" }
+openmls-be = { path = "../openmls-be" }
+mlsrs-be = { path = "../mlsrs-be" }
+store = { path = "../store" }
+net = { path = "../net" }
+lora = { path = "../../../crates/lora" }
+rns = { path = "../rns" }
+mesh = { path = "../mesh" }
+anyhow.workspace = true
+clap.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

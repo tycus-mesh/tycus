@@ -1,0 +1,16 @@
+[package]
+name = "mesh"
+description = "Link-agnostic multicast + delay-tolerant network simulator"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+mesh-core = { path = "../../../crates/mesh-core", features = ["modelled"] }
+link-sched = { path = "../../../crates/link-sched" }
+mesh-link = { path = "../../../crates/mesh-link" }
+rand.workspace = true
+rand_chacha.workspace = true
+lora = { path = "../../../crates/lora" }

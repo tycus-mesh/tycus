@@ -1,0 +1,22 @@
+[package]
+name = "rnode"
+description = "RNode radio driver: KISS framing, the RNode host protocol, and a device over a serial port or any byte stream"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serialport = { workspace = true, optional = true }
+
+[features]
+default = ["serial"]
+# Rnode::open on a serial port, and the rnode hardware-check binary.
+serial = ["dep:serialport"]
+
+[[bin]]
+name = "rnode"
+path = "src/bin/rnode.rs"
+required-features = ["serial"]

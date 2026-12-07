@@ -1,0 +1,18 @@
+[package]
+name = "radio-xfer"
+description = "Hardware tool: real signed network messages between two RNodes through radio-link"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+radio-link = { path = "../radio-link" }
+link-sched = { path = "../link-sched" }
+mesh-link = { path = "../mesh-link" }
+mesh-core = { path = "../mesh-core" }
+lora = { path = "../lora" }
+rnode = { path = "../rnode" }
+identity = { path = "../identity" }
+node = { path = "../node" }

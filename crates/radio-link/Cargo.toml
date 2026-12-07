@@ -1,0 +1,21 @@
+[package]
+name = "radio-link"
+description = "The mesh link layer over a packet radio: sealed frames, pacing and timers around mesh-link's hop reliability"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# An in-memory radio medium for tests (`medium`).
+test-support = []
+
+[dependencies]
+anyhow.workspace = true
+mesh-link = { path = "../mesh-link" }
+link-sched = { path = "../link-sched" }
+mesh-core = { path = "../mesh-core" }
+lora = { path = "../lora" }
+
+[dev-dependencies]
+ed25519-dalek.workspace = true

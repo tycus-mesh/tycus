@@ -1,0 +1,8 @@
+[project]
+name = "rns-check"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "rns>=1.6.0",
+]

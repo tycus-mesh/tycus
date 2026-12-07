@@ -1,0 +1,17 @@
+[package]
+name = "equivalence"
+description = "The same scenario through the simulator and through production `node` processes"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Run with `scripts/equivalence.sh`: it builds `node` in the production
+# workspace (no `modelled`) and points these tests at it.
+[dependencies]
+node-testkit = { path = "../../../crates/node-testkit" }
+
+[dev-dependencies]
+bench = { path = "../bench" }
+mesh = { path = "../mesh" }
+mesh-core = { path = "../../../crates/mesh-core" }

@@ -1,0 +1,12 @@
+[package]
+name = "rns"
+description = "Reticulum (RNS 1.6) wire-cost model for MLS messages"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bzip2.workspace = true
+lora = { path = "../../../crates/lora" }

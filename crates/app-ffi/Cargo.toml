@@ -1,0 +1,22 @@
+[package]
+# Underscored: cargokit (app/rust_builder) takes the library file name
+# from the package name.
+name = "app_ffi"
+description = "flutter_rust_bridge bindings for app-core (the Flutter app in app/)"
+edition.workspace = true
+version.workspace = true
+license = "AGPL-3.0-or-later"
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+app-core = { path = "../app-core" }
+# Pinned with the Dart package (app/pubspec.yaml) and the codegen.
+flutter_rust_bridge = "=2.13.0"
+zeroize.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

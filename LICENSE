@@ -1,0 +1,36 @@
+Tycus Licensing
+
+Copyright (c) 2026 Circuit Dojo LLC. All rights reserved.
+
+This repository is licensed by component so that the protocol specifications
+and core networking/radio stack can be reused freely, while the end-user
+messaging application remains copyleft:
+
+1. Protocol specifications (`spec/`)
+   Licensed under the Apache License, Version 2.0 (`Apache-2.0`).
+   See `LICENSE-APACHE` or `spec/LICENSE`.
+
+2. Core protocol, daemon, radio, and tooling (`crates/*` except `app-core` and
+   `app-ffi`, plus `sim/`, `fuzz/`, `bench/`, `scripts/`, `tools/`, and
+   remaining repository files not listed below)
+   Dual-licensed under either of:
+     - Apache License, Version 2.0 (`LICENSE-APACHE`)
+     - MIT License (`LICENSE-MIT`)
+   at your option (`MIT OR Apache-2.0`).
+
+3. Application (`app/`, `crates/app-core/`, `crates/app-ffi/`)
+   Licensed under the GNU Affero General Public License, Version 3 or later
+   (`AGPL-3.0-or-later`).
+   See `LICENSE-AGPL` or the `LICENSE` file in each of those directories.
+
+Trademarks
+
+These licenses do not grant permission to use the trade names, trademarks,
+service marks, or product names of Circuit Dojo LLC or Tycus, except as
+required for reasonable and customary use in describing the origin of the work.
+
+Third-party components
+
+Dependencies and bundled third-party software (such as `app/rust_builder/cargokit`
+and crates/packages resolved via Cargo, Dart/Pub, Gradle, or CocoaPods) remain
+subject to their own respective licenses.

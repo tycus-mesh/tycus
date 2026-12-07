@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <!-- Tycus logo: geometric teal T with amber and cyan signal nodes on dark slate. -->
+  <rect id="background" width="1024" height="1024" fill="#0d1519"/>
+  <g id="mark">
+    <path d="M256 252H768V380H576V732H448V380H256V252Z" fill="#14b8a6"/>
+    <circle cx="256" cy="316" r="40" fill="#f59e0b"/>
+    <circle cx="768" cy="316" r="40" fill="#f59e0b"/>
+    <circle cx="512" cy="732" r="40" fill="#5eead4"/>
+  </g>
+</svg>

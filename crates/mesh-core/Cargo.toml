@@ -1,0 +1,56 @@
+[package]
+name = "mesh-core"
+description = "Sans-IO network layer of the mesh: per-node multicast and capability state machine"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Serialize node state (real nodes persist it; the simulator does not).
+serde = ["dep:serde"]
+# Store the values a node keeps in its rows as minicbor (`Timer`, and the
+# ids and rights inside the chat app's actions).
+cbor = ["dep:minicbor"]
+# The simulator's modelled cryptography (keyed hashes standing in for
+# Ed25519, stand-in admin keys) and its test hooks. Enabled only in the
+# simulator workspace (`sim/`), never in this one, so neither the daemon
+# (`node`) nor its tests build it; guarded by `crates/node/tests/no_modelled.rs`.
+modelled = []
+
+[dependencies]
+serde = { workspace = true, optional = true }
+minicbor = { workspace = true, optional = true }
+anyhow.workspace = true
+rand.workspace = true
+sha2.workspace = true
+
+# Tests that use the modelled crypto. Nothing in this workspace enables the
+# feature, so run them explicitly: `cargo test -p mesh-core --features modelled`.
+[[test]]
+name = "dedup"
+required-features = ["modelled"]
+
+[[test]]
+name = "retention"
+required-features = ["modelled"]
+
+[[test]]
+name = "branch_failure"
+required-features = ["modelled"]
+
+[[test]]
+name = "multipath"
+required-features = ["modelled"]
+
+[[test]]
+name = "routing"
+required-features = ["modelled"]
+
+[[test]]
+name = "aggregation"
+required-features = ["modelled"]
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+curve25519-dalek.workspace = true

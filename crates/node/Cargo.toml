@@ -1,0 +1,110 @@
+[package]
+name = "node"
+description = "Real network node: QUIC links admitted by credentials, durable store"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["chat", "serial", "blobs", "backup"]
+# LoRa interfaces on an RNode at a serial path. Without it (a phone app,
+# which supplies its radio as a byte stream: `lora app`), the node links no
+# serial port library, and a lora line naming a serial path is refused.
+serial = ["rnode/serial"]
+# The MLS conversation app (`node chat …`). A relay router builds without it.
+chat = ["dep:openmls", "dep:openmls_rust_crypto", "dep:openmls_basic_credential", "dep:openmls_traits", "dep:openmls_sqlite_storage"]
+# Encrypted media blob storage and `msg-blob/1` QUIC protocol (spec/media.md).
+# Small-flash OpenWrt relay routers build without it (`--no-default-features --features serial`).
+blobs = ["dep:chacha20poly1305"]
+# Encrypted identity backup and restore (spec/backup.md).
+# Small-flash OpenWrt relay routers build without it (`--no-default-features --features serial`).
+backup = ["dep:argon2", "dep:chacha20poly1305", "dep:bzip2", "dep:rustix", "dep:tempfile"]
+# Local vault and encryption at rest (spec/vault.md): SQLCipher for `node.db`
+# and `chat.db`, Argon2id + HKDF + ChaCha20-Poly1305 for `vault.meta`,
+# `node.key`, and `media_cache/`. Excluded from OpenWrt builds (`default`
+# omits it) to keep router unattended boots and stay within RELAY_SIZE_BUDGET.
+at-rest = [
+    "dep:argon2",
+    "dep:chacha20poly1305",
+    "dep:hkdf",
+    "dep:subtle",
+    "identity/at-rest",
+    "rusqlite/bundled-sqlcipher",
+    "dep:libsqlite3-sys",
+]
+# Compile named crash points (NODE_CRASH_AT=<point> aborts the process there).
+test-failpoints = []
+# A LoRa interface whose serial path is a Unix socket runs the RNode
+# protocol over that socket (the fake RNodes of `node-testkit`) instead of
+# a serial port. The testkit turns it on for every test build of this
+# package.
+test-support = []
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+rustix = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+identity = { path = "../identity" }
+link-sched = { path = "../link-sched" }
+mesh-core = { path = "../mesh-core", features = ["serde", "cbor"] }
+mesh-link = { path = "../mesh-link" }
+radio-link = { path = "../radio-link" }
+lora = { path = "../lora" }
+rnode = { path = "../rnode", default-features = false }
+serde.workspace = true
+postcard.workspace = true
+minicbor.workspace = true
+rand.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+rusqlite.workspace = true
+openmls = { workspace = true, optional = true }
+openmls_rust_crypto = { workspace = true, optional = true }
+openmls_basic_credential = { workspace = true, optional = true }
+openmls_traits = { workspace = true, optional = true }
+openmls_sqlite_storage = { workspace = true, optional = true }
+serde_json.workspace = true
+hmac.workspace = true
+hkdf = { workspace = true, optional = true }
+sha2.workspace = true
+chacha20poly1305 = { workspace = true, optional = true }
+argon2 = { workspace = true, optional = true }
+bzip2 = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+zeroize.workspace = true
+data-encoding.workspace = true
+
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+# Apple targets use CommonCrypto (`-DSQLCIPHER_CRYPTO_CC`) via
+# `rusqlite/bundled-sqlcipher`; non-Apple targets (Android, Linux) statically
+# vendor OpenSSL so no host `libssl-dev` is required.
+libsqlite3-sys = { workspace = true, optional = true, features = ["bundled-sqlcipher-vendored-openssl"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true
+# Production crates only: the simulator lives in its own workspace (`sim/`)
+# so its `mesh-core/modelled` feature never reaches these tests' builds.
+node-testkit = { path = "../node-testkit" }
+# The application radio carried to a real RNode (h8_app_radio).
+serialport.workspace = true
+# r1_delivery builds a real MLS group even without the `chat` feature (a
+# relay router must carry ciphertext it cannot read).
+openmls.workspace = true
+openmls_rust_crypto.workspace = true
+openmls_basic_credential.workspace = true
+
+[[test]]
+name = "r19_media_blobs"
+required-features = ["blobs"]
+
+[[test]]
+name = "r20_backup"
+required-features = ["backup", "chat"]
+
+[[test]]
+name = "r21_vault"
+required-features = ["at-rest", "backup", "chat"]

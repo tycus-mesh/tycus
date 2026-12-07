@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>method</key>
+    <string>app-store-connect</string>
+    <key>teamID</key>
+    <string>AC2S8UTXK2</string>
+    <key>signingStyle</key>
+    <string>manual</string>
+    <key>signingCertificate</key>
+    <string>6FA8A4ECC52D84C1F632F6202D66631C6A2B081C</string>
+    <key>provisioningProfiles</key>
+    <dict>
+        <key>com.circuitdojo.tycus</key>
+        <string>Tycus App Store</string>
+        <key>com.circuitdojo.tycus.ShareExtension</key>
+        <string>Tycus ShareExtension App Store</string>
+    </dict>
+</dict>
+</plist>

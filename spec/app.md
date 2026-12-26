@@ -21,7 +21,7 @@ How an application on a device talks to that device's own node. The node is the 
 - **Applications are named.** An application names itself (a short string) when it connects, and every request on that connection is that application's.
 - **Group deliveries go to the application that subscribed** to the group (section 4). One group has one subscribing application on a node.
 - **Unicast deliveries** (messages sent to this node, with no group) are sorted by their first payload byte:
-  - **0x10–0x1F, mailbox messages** ([mailbox.md](mailbox.md)): the node handles them itself, except `Stored`, `JoinRefused` (reason 3, full), and legacy `Refused` for full. Those go to the application subscribed to the group they name, and only if their source is one of that subscription's `mailboxes` (§4). Otherwise they are dropped.
+  - **0x10–0x1F, mailbox messages** ([mailbox.md](mailbox.md)): the node handles them itself, except `Stored`, `JoinRefused` (reason 3, full), legacy `Refused` for full, and `JoinAck`. Those go to the application subscribed to the group they name, and only if their source is one of that subscription's `mailboxes` (§4). Otherwise they are dropped.
   - **Anything else,** including the MLS layer's envelopes (types 0x01–0x0F, [mls.md](mls.md)): to the application the node's configuration names as its unicast receiver. That application's deliveries wait in its inbox even before it first connects. A node whose configuration names no unicast receiver drops these deliveries: nothing on it reads them.
 - **Dropped deliveries** are counted in `Status` by reason.
 - **Requests and replies alternate:** one request, then one reply.
@@ -31,7 +31,7 @@ How an application on a device talks to that device's own node. The node is the 
 
 | Request | Effect | Reply |
 |---|---|---|
-| `Subscribe { tag, roots, cap, mailboxes }` | Join the group's tree toward the candidate `roots`, in order, presenting the subscribe capability `cap`. `mailboxes` is the group's current mailbox list ([mls.md](mls.md)): at most 8 distinct node ids, excluding this node's own node id. The node pulls from them and accepts `Stored` acks and `JoinRefused` / full refusals only from them ([mailbox.md](mailbox.md)). A repeat `Subscribe` that changes `mailboxes` applies the same pull-round update rules as `SetMailboxes` ([mailbox.md](mailbox.md), §6). A group's admin issues its own (§6). Group deliveries for `tag` go to this application. | `Ok` |
+| `Subscribe { tag, roots, cap, mailboxes }` | Join the group's tree toward the candidate `roots`, in order, presenting the subscribe capability `cap`. `mailboxes` is the group's current mailbox list ([mls.md](mls.md)): at most 8 distinct node ids, excluding this node's own node id. The node pulls from them and accepts `Stored` acks, `JoinAck`, and `JoinRefused` / full refusals only from them ([mailbox.md](mailbox.md)). A repeat `Subscribe` that changes `mailboxes` applies the same pull-round update rules as `SetMailboxes` ([mailbox.md](mailbox.md), §6). A group's admin issues its own (§6). Group deliveries for `tag` go to this application. | `Ok` |
 | `Unsubscribe { tag }` | Drop this node's local subscription to the group. If the node is then left with no branch, it prunes upstream ([net.md](net.md), Prune). Undelivered messages for the group are discarded. | `Ok` |
 | `GrantPublish { cap }` | Use the publish capability `cap` when publishing to its group. It must name this node. | `Ok` |
 | `Send { tag, payload, idem }` | Publish `payload` to the group. | `Sent { msg_id, expires_s }` |

@@ -339,6 +339,7 @@ fn announce(key: &NodeKey, signed: bool, src: NodeId, dest: Dest, n: u64) -> Net
         seq: n,
         addr: None,
         services: Vec::new(),
+        gateway_cred: None,
         metric: 0,
     }
     .encode()
@@ -447,6 +448,7 @@ fn announces_are_signed_routed_and_never_delivered() {
             .iter()
             .map(|c| c.repeat(16))
             .collect(),
+        gateway_cred: None,
         metric: 0,
     }
     .encode()

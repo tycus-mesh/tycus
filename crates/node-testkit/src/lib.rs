@@ -227,6 +227,7 @@ pub struct NodeProc {
     pub id: NodeId,
     pub cfg_path: PathBuf,
     pub child: Option<Child>,
+    cred_flags: u8,
 }
 
 pub struct Cluster {
@@ -403,6 +404,7 @@ impl Cluster {
                 id: NodeId(ids[i]),
                 cfg_path,
                 child: None,
+                cred_flags: 0,
             });
         }
         let c = Self {
@@ -436,7 +438,7 @@ impl Cluster {
             vec![Credential::issue(
                 &KeySigner(&origin),
                 key.public(),
-                0,
+                self.nodes[i].cred_flags,
                 i as u32,
             )]
         };
@@ -444,6 +446,26 @@ impl Cluster {
             origination: origin.public(),
             chain,
         }
+    }
+
+    /// Re-issue `name`'s credential in its store with `flags` (e.g.
+    /// `mesh_core::cred::MAY_GATEWAY`). No-op for the origination node (index 0).
+    /// Must be called before `name` starts.
+    pub fn set_cred_flags(&mut self, name: &str, flags: u8) {
+        let i = self.idx(name);
+        if i == 0 {
+            return;
+        }
+        assert!(
+            self.nodes[i].child.is_none(),
+            "set_cred_flags({name}) called while running"
+        );
+        self.nodes[i].cred_flags = flags;
+        let net = self.network(name);
+        let mut store = node::store::Store::open(&self.nodes[i].dir.join("node.db")).unwrap();
+        store
+            .step(|t| t.put_network(&net.origination, &cred::encode_chain(&net.chain)))
+            .unwrap();
     }
 
     /// Put nodes `names` on the cluster's radio medium, before they start:

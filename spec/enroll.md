@@ -8,11 +8,12 @@ Who may be on a network, and how a node joins one. A network is run by whoever h
 
 | Role | Can | Chain |
 |---|---|---|
-| **Origination node** | create network admins; add standard nodes; revoke ([net.md](net.md), Network revocation) | none: its public key is the network's anchor |
-| **Network admin** | add standard nodes | one credential, from the origination node, with *may add* |
+| **Origination node** | create network admins and gateways; add standard nodes; advertise a public gateway address; revoke ([net.md](net.md), Network revocation) | none: its public key is the network's anchor |
+| **Network admin** | add standard nodes (`flags = 0`) | one credential, from the origination node, with *may add* |
+| **Gateway** | advertise a public QUIC gateway address in its `Announce` ([net.md](net.md), Announce) | none (if the origination node), or one credential from the origination node with *may gateway* (combinable with *may add*) |
 | **Standard node** | nothing beyond taking part | two credentials: its own from a network admin, then the network admin's; or one, if the origination node issued it |
 
-Only the origination node creates network admins, so a chain is at most two credentials. Only the origination node revokes: whoever polices the network runs it. Whether a node relays traffic is its own configuration, not a role.
+Only the origination node creates network admins and gateways (any non-zero credential flags), so a chain is at most two credentials. Only the origination node revokes: whoever polices the network runs it. Whether a node relays traffic is its own configuration, not a role.
 
 **The network** is identified by its origination public key. Every node receives it when it joins (§4). A network begins when its operator sets up a node as the origination node: that node's own key becomes the origination key, and it holds no chain. An origination node never enrolls in another network.
 
@@ -24,7 +25,7 @@ Only the origination node creates network admins, so a chain is at most two cred
 |---:|---:|---|
 | 0 | 1 | format: 0x01 ([net.md](net.md), Format versions under Conventions) |
 | 1 | 32 | subject public key |
-| 33 | 1 | flags: bit 0 *may add*; other bits 0 (bit 1 is reserved) |
+| 33 | 1 | flags: bit 0 (`0x01`) *may add*, bit 1 (`0x02`) *may gateway*; other bits 0 |
 | 34 | 32 | issuer public key |
 | 66 | 4 | serial, chosen by the issuer, unique among its credentials. It identifies the credential for the issuer's records; no check reads it |
 | 70 | 64 | issuer signature, domain `cred`, over bytes 0–69 |
@@ -32,7 +33,7 @@ Only the origination node creates network admins, so a chain is at most two cred
 **Checking a chain.** A chain lists credentials from the node's own to the one nearest the anchor. It is valid when:
 1. each signature verifies under its issuer key;
 2. each credential's issuer key is the next credential's subject key, and the last one's issuer key is the origination key;
-3. a credential issued by a network admin has no flags set, and the network admin's credential has *may add* and was issued by the origination node;
+3. a credential issued by a network admin has no flags set (`flags = 0`), and the network admin's credential has *may add* and was issued by the origination node (only the origination node may set *may add*, *may gateway*, or both);
 4. the chain has at most 2 credentials;
 5. no subject or issuer key in it belongs to a node revoked from the network.
 
@@ -49,7 +50,7 @@ An issuer (the origination node or a network admin) invites one node with a toke
 | 2 | enrollment port |
 | 16 | secret, used once |
 | 4 | expiry, seconds by the issuer's own clock; only the issuer reads it |
-| 1 | flags the credential will carry (a network admin may only issue 0) |
+| 1 | flags the credential will carry (only the origination node may set *may add* (`--may-add`) or *may gateway* (`--gateway`); a network admin may only issue 0) |
 | 2 | offer length, then that many bytes: an MLS offer to embed ([mls.md](mls.md), §5), or 0 |
 
 ## 4. Enrollment exchange
@@ -123,7 +124,7 @@ The new node then links to the issuer like any neighbor ([net.md](net.md), Conne
 Which QUIC links a node dials, beyond the peers it is configured with ([net.md](net.md), Connection). No link is a route by itself: routes come only from announces ([net.md](net.md), Routing).
 
 - **The inviter.** A node that enrolled always dials the issuer that enrolled it, as a configured peer. That link carries the node's first announces and table exchange, and nothing else about it is special.
-- **Gateways.** A node whose QUIC interface is reachable at a public address may set it, and then announces it ([net.md](net.md), Announce). A node that announces an address is a **gateway**. Whether it also offers a service, such as `gateway`, is its configuration ([app.md](app.md) §4).
+- **Gateways.** A node whose QUIC interface is reachable at a public address may set it (`public`), and announces it ([net.md](net.md), Announce) if it is the origination node or holds a depth-1 credential from the origination node with *may gateway* (`node invite --gateway`). A node that announces an address is a **gateway**. A node configured with `public` that is neither the origination node nor a *may gateway* holder does not announce that address (though a *may add* admin still uses its configured `public` host in its invitation tokens, below). Whether it also offers a service, such as `gateway`, is its configuration ([app.md](app.md) §4).
 - **Public address and enrollment.** A node's public address is one host, an IP address or a DNS name, with the port its link listener is reached at from outside (which a port forward may change). A node with a public address writes that host in its invitation tokens, with its enrollment port (§3), and gives that public link port as its port for links in the enrollment reply (§4). The operator forwards the enrollment port to the enrollment listener unchanged: there is no separate public enrollment address. The new node stores its inviter as the token's host with the reply's link port, so a name stays a name.
 - **Names.** A node looks a name up before every attempt to dial it, with no cache, so a changed address is used at the next attempt. An address it can use is, from an IPv4 socket, an IPv4 address, and from an IPv6 socket either kind (an IPv4 address as IPv4-mapped). In one attempt it tries each address it can use, in the order looked up, until one connects. A failed lookup, no address it can use, or every one failing, is a failed dial. The rules for an IP address (Choosing, below) apply to the address looked up. Two gateway addresses are the same only if their host text and port are the same: a name is never compared with the addresses it looks up to.
 - **Who dials gateways.** A node that announces no address keeps up to *k* gateways dialed, *k* its configuration (2 by default; 0 turns this off). A gateway never dials a gateway on this account. So every link made this way is configured on one side only, at the node without an address, as a link must be ([net.md](net.md), Connection: a link configured on both sides never comes up).
@@ -132,7 +133,7 @@ Which QUIC links a node dials, beyond the peers it is configured with ([net.md](
   - **Deselecting.** A chosen gateway is deselected at once when its route expires or is lost or it is revoked; when its announce no longer carries the address it is dialed at, the next time the node chooses (it may be chosen again at a new one); and at the first failed dial or admission: the connection fails, its credentials don't check, or it refuses the link as configured on both sides. How long a gateway deselected for a failure is skipped depends on the failure:
     - **Refused** (TLS identity or ALPN failure, credential exchange failure or timeout, revocation, or refusal as configured on both sides): skipped for one announce period *P*.
     - **Unreachable** (DNS lookup failure, no usable address, QUIC handshake timeout, or socket/network error, which is indistinguishable from local lack of IP connectivity): skipped with bounded exponential backoff starting at 60 s and doubling on consecutive failures up to min(600 s, *P*) (1, 2, 4, 8, 10 min). The failure count resets when the gateway's link comes up, its route is lost, or its announced address changes.
-  - **Stored.** A chosen gateway is stored as a peer, to be dialed again after a restart, only once its link is admitted. Until then the choice is held only while the node runs, so origins that never admit (made-up ones, [net.md](net.md), Known gaps) leave nothing stored. One deselected while its dial was under way, whose connection still comes up, is stored as a peer that dialed this node: not dialed, but kept while anything is owed to it.
+  - **Stored.** A chosen gateway is stored as a peer, to be dialed again after a restart, only once its link is admitted. Until then the choice is held only while the node runs, so gateways that fail to admit leave nothing stored. One deselected while its dial was under way, whose connection still comes up, is stored as a peer that dialed this node: not dialed, but kept while anything is owed to it.
   - **What is owed** to a deselected gateway stays owed ([net.md](net.md), Custody), and goes over any link that reaches it again.
 - **Consequences.**
   - A network made only of gateways makes no links this way: its links must be configured.
@@ -153,9 +154,9 @@ A network admin (`MAY_ADD`, §1) that cannot host its own public enrollment list
       - Error: `status = 0x01`, `code: u8`, `msg_len: u16`, `msg: [u8; msg_len]` (UTF-8 diagnostic).
     - Error codes: `0x01` `NotAuthorized`, `0x02` `NoEnrollListener`, `0x03` `RateLimited`, `0x04` `Malformed`, `0x05` `Unsupported`.
 - **Policy, validation, and bounds:**
-  - The server always mints `flags = 0` (standard node). Remote minting of `MAY_ADD` credentials is never permitted; admin credentials are issued only locally on the origination node.
-  - `ttl_s` must be in `60..=86_400` (1 minute to 24 hours); out-of-range values fail with `Malformed`.
-  - Before returning a delegated token, the home node commits the requesting admin's node ID alongside the invitation. Admission of a remote mint request is limited to 4 usable invitations for that sponsor and 16 across the issuer. Unused invitations and invitations in the same-key retry window both count. These limits survive restart. A sponsor's revocation immediately retires its invitations and frees those slots. Permanently unusable invitation rows (expired past any same-key retry window, retired, or sponsored by a revoked administrator) are pruned from SQLite and daemon memory after persisting the issuer's serial high-water mark (`invite_serial_floor`) in the same transaction.
+  - The server always mints `flags = 0` (standard node). Remote minting of `MAY_ADD` or `MAY_GATEWAY` credentials is never permitted; privileged credentials are issued only locally on the origination node.
+  - `ttl_s` must be in `60..=604_800` (1 minute to 7 days); out-of-range values fail with `Malformed`.
+  - Before returning a delegated token, the home node commits the requesting admin's node ID alongside the invitation. Admission of a remote mint request is limited to 64 usable invitations for that sponsor and 256 across the issuer. Unused invitations and invitations in the same-key retry window both count. These limits survive restart. A sponsor's revocation immediately retires its invitations and frees those slots. Permanently unusable invitation rows (expired past any same-key retry window, retired, or sponsored by a revoked administrator) are pruned from SQLite and daemon memory after persisting the issuer's serial high-water mark (`invite_serial_floor`) in the same transaction.
   - **Post-restore hold:** restoring an origination node from backup ([backup.md](backup.md) §5) persists a durable hold (`delegated_enroll_paused`) because the backup's `net_revoked` table may predate later administrator revocations. While the hold is set, `msg-admin/1` refuses `CreateInvite` with `NotAuthorized` (local operator `node invite` remains usable). The hold is surfaced in `Status::delegated_enroll_paused` and cleared explicitly by the operator via `node enroll resume <dir>` (`Request::ResumeDelegatedEnroll`) once revocations and administrators are reconciled.
   - A completed enrollment gives the member a credential signed directly by the home node. To remove an already-enrolled member, revoke that member's node ID.
   - The client validates the returned `msg1:` token before accepting it: it must decode cleanly, name the dialed issuer's `NodeId`, carry `flags = 0`, and embed the exact requested `offer`.

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart';
@@ -15,10 +16,11 @@ import '../vault.dart';
 import 'avatars.dart';
 import 'backup.dart' show copySensitiveText, inviteClipboardTtlSeconds;
 import 'common.dart';
+import 'emoji.dart';
 import 'group_mailboxes.dart';
 import 'links.dart';
 import 'message_info.dart';
-import 'network_invite.dart' show inviteTtlOptions, inviteTtlPhrase;
+import 'network_invite.dart' show InviteTtlPicker, inviteTtlPhrase;
 import 'photo_widgets.dart';
 import 'theme.dart';
 import 'video_widgets.dart';
@@ -56,10 +58,41 @@ typedef BubbleLayout = ({RunPosition position, bool showTime, bool showLabel});
 /// The longest gap between two messages of one run.
 const runGapS = 5 * 60;
 
+/// Whether [m] is an emoji-only text message (1 to 3 emojis, no attachment)
+/// that renders enlarged without a bubble background.
+bool isJumboEmojiMessage(Message m) =>
+    m.attachment == null &&
+    m.systemDivider == null &&
+    jumboEmojiCount(m.text) != null;
+
+/// Grouped reactions sharing one [emoji] on a message, preserving first-seen
+/// order.
+typedef ReactionGroup = ({
+  String emoji,
+  List<Reaction> items,
+  bool includesMe,
+});
+
+/// Aggregates [reactions] by emoji in first-seen order.
+List<ReactionGroup> groupReactions(List<Reaction> reactions) {
+  if (reactions.isEmpty) return const [];
+  final byEmoji = <String, List<Reaction>>{};
+  for (final r in reactions) {
+    (byEmoji[r.emoji] ??= []).add(r);
+  }
+  return [
+    for (final e in byEmoji.entries)
+      (emoji: e.key, items: e.value, includesMe: e.value.any((r) => r.mine)),
+  ];
+}
+
 /// Whether [b], just after [a], continues [a]'s run: the same sender, the
 /// same day, the same origin conversation, and at most [runGapS] apart.
+/// Bubble-less jumbo emoji messages break a run so adjacent bubbles keep
+/// full rounded corners.
 bool _joins(Message a, Message b) {
   if (a.systemDivider != null || b.systemDivider != null) return false;
+  if (isJumboEmojiMessage(a) || isJumboEmojiMessage(b)) return false;
   if (a.originTag != b.originTag) return false;
   if (a.from != b.from || a.mine != b.mine) return false;
   final (at, bt) = (a.atS.toInt(), b.atS.toInt());
@@ -732,9 +765,35 @@ class _ConversationState extends ConsumerState<ConversationScreen> {
     }
   }
 
-  Future<void> _messageActions(Message m, String senderLabel) async {
+  Future<void> _react(Message m, String emoji) async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await ref.read(facadeProvider).react(widget.id, m.from, m.id, emoji);
+    } catch (e) {
+      if (mounted) {
+        messenger.showSnackBar(SnackBar(content: Text(errorText(e))));
+      }
+    }
+  }
+
+  Future<void> _messageActions(
+    Message m,
+    String senderLabel, {
+    required bool canReact,
+  }) async {
+    unawaited(HapticFeedback.mediumImpact());
     final cachedPath = m.attachment?.localPath;
-    final action = await showModalBottomSheet<String>(
+    final myReaction = m.reactions.where((r) => r.mine).firstOrNull?.emoji;
+    final quickChoices = [
+      if (myReaction != null && !quickReactionEmojis.contains(myReaction))
+        myReaction,
+      ...quickReactionEmojis.take(
+        myReaction != null && !quickReactionEmojis.contains(myReaction)
+            ? quickReactionEmojis.length - 1
+            : quickReactionEmojis.length,
+      ),
+    ];
+    final result = await showModalBottomSheet<({String action, String? emoji})>(
       context: context,
       builder: (context) {
         final scheme = Theme.of(context).colorScheme;
@@ -742,11 +801,70 @@ class _ConversationState extends ConsumerState<ConversationScreen> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              if (canReact) ...[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                    Space.m,
+                    Space.m,
+                    Space.m,
+                    Space.s,
+                  ),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      key: const Key('quick reaction bar'),
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        for (final e in quickChoices) ...[
+                          _QuickReactionButton(
+                            key: ValueKey('quick react $e'),
+                            emoji: e,
+                            selected: e == myReaction,
+                            onTap: () {
+                              unawaited(HapticFeedback.selectionClick());
+                              Navigator.of(context).pop((
+                                action: 'react',
+                                emoji: e == myReaction ? '' : e,
+                              ));
+                            },
+                          ),
+                          const SizedBox(width: Space.xs),
+                        ],
+                        Tooltip(
+                          message: 'More reactions',
+                          child: Material(
+                            color: scheme.surfaceContainerHigh,
+                            shape: const CircleBorder(),
+                            child: InkWell(
+                              key: const Key('more reactions'),
+                              customBorder: const CircleBorder(),
+                              onTap: () => Navigator.of(
+                                context,
+                              ).pop((action: 'pick_emoji', emoji: null)),
+                              child: SizedBox(
+                                width: 42,
+                                height: 42,
+                                child: Icon(
+                                  Icons.add_reaction_outlined,
+                                  size: 22,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const Divider(height: 1),
+              ],
               if (m.text.isNotEmpty)
                 ListTile(
                   leading: const Icon(Icons.copy),
                   title: const Text('Copy'),
-                  onTap: () => Navigator.of(context).pop('copy'),
+                  onTap: () =>
+                      Navigator.of(context).pop((action: 'copy', emoji: null)),
                 ),
               if (cachedPath != null)
                 ListTile(
@@ -756,25 +874,42 @@ class _ConversationState extends ConsumerState<ConversationScreen> {
                     MediaKind.video => 'Share video',
                     _ => 'Share photo',
                   }),
-                  onTap: () => Navigator.of(context).pop('share'),
+                  onTap: () =>
+                      Navigator.of(context).pop((action: 'share', emoji: null)),
                 ),
               ListTile(
                 leading: const Icon(Icons.info_outline),
                 title: const Text('Message info'),
-                onTap: () => Navigator.of(context).pop('info'),
+                onTap: () =>
+                    Navigator.of(context).pop((action: 'info', emoji: null)),
               ),
               ListTile(
                 leading: Icon(Icons.delete_outline, color: scheme.error),
                 title: Text('Delete', style: TextStyle(color: scheme.error)),
-                onTap: () => Navigator.of(context).pop('delete'),
+                onTap: () => Navigator.of(
+                  context,
+                ).pop((action: 'delete', emoji: null)),
               ),
             ],
           ),
         );
       },
     );
-    if (!mounted || action == null) return;
-    if (action == 'copy') {
+    if (!mounted || result == null) return;
+    final action = result.action;
+    if (action == 'react' && result.emoji != null) {
+      await _react(m, result.emoji!);
+    } else if (action == 'pick_emoji') {
+      final picked = await showEmojiPickerSheet(
+        context,
+        currentEmoji: myReaction,
+        title: 'React with emoji',
+        clearLabel: myReaction != null ? 'Remove reaction' : null,
+      );
+      if (picked != null && mounted) {
+        await _react(m, picked);
+      }
+    } else if (action == 'copy') {
       copyText(context, m.text, 'Message');
     } else if (action == 'share' && cachedPath != null) {
       final messenger = ScaffoldMessenger.of(context);
@@ -813,6 +948,28 @@ class _ConversationState extends ConsumerState<ConversationScreen> {
     }
   }
 
+  Future<void> _showReactionsSheet(
+    Message m, {
+    required bool canReact,
+    required String Function(String from) name,
+    String? initialEmoji,
+  }) async {
+    final remove = await showModalBottomSheet<bool>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (_) => _ReactionsSheet(
+        reactions: m.reactions,
+        canReact: canReact,
+        name: name,
+        initialEmoji: initialEmoji,
+      ),
+    );
+    if (remove == true && mounted) {
+      await _react(m, '');
+    }
+  }
+
   Future<void> _delete(Message m) async {
     final sure = await confirmDestructive(
       context,
@@ -837,7 +994,21 @@ class _ConversationState extends ConsumerState<ConversationScreen> {
     final peers = ref.watch(peersProvider).value ?? [];
     final names = ref.watch(namesProvider).value ?? const <String, String>{};
     final me = ref.watch(meProvider).value;
+    final issuer = ref.watch(statusProvider.select((s) => s.value?.issuer));
     final scheme = Theme.of(context).colorScheme;
+    final showFullRefusedBanner =
+        conv != null &&
+        conv.isAdmin &&
+        !conv.closed &&
+        conv.fullRefusedMailboxes.isNotEmpty;
+    final showMailboxWaitingBanner =
+        conv != null &&
+        !showFullRefusedBanner &&
+        conv.isAdmin &&
+        !conv.closed &&
+        conv.mailboxes.isNotEmpty &&
+        (conv.unacked > 0 || conv.notDelivered > 0) &&
+        conv.mailboxes.every((mb) => conv.unconfirmedMailboxes.contains(mb));
     return Scaffold(
       appBar: AppBar(
         title: conv == null
@@ -949,6 +1120,32 @@ class _ConversationState extends ConsumerState<ConversationScreen> {
                 }
               },
             ),
+          if (showFullRefusedBanner)
+            _MailboxFullBanner(
+              mailboxes: conv.fullRefusedMailboxes,
+              peers: peers,
+              issuer: issuer,
+              onOpenMailboxes: () => Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => GroupMailboxesScreen(id: widget.id),
+                ),
+              ),
+              onDismiss: () => busy(
+                context,
+                'Dismissing',
+                () => ref
+                    .read(facadeProvider)
+                    .dismissMailboxFullNotices(widget.id),
+              ),
+            )
+          else if (showMailboxWaitingBanner)
+            _MailboxWaitingBanner(
+              onOpenMailboxes: () => Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => GroupMailboxesScreen(id: widget.id),
+                ),
+              ),
+            ),
           Expanded(
             child: ref
                 .watch(historyProvider(widget.id))
@@ -985,6 +1182,7 @@ class _ConversationState extends ConsumerState<ConversationScreen> {
                       // other could have (including stitched/pending members).
                       group: otherCount > 1,
                       canRetry: conv != null && !conv.closed,
+                      canReact: conv != null && !conv.closed && !conv.leaving,
                       convClosed: conv?.closed == true,
                       name: (from) => displayName(
                         from,
@@ -1100,6 +1298,7 @@ class _ConversationState extends ConsumerState<ConversationScreen> {
     List<Message> msgs, {
     required bool group,
     required bool canRetry,
+    required bool canReact,
     required bool convClosed,
     required String Function(String from) name,
   }) {
@@ -1142,6 +1341,7 @@ class _ConversationState extends ConsumerState<ConversationScreen> {
           layout.position == RunPosition.only ||
           layout.position == RunPosition.first;
       final who = m.mine ? 'You' : name(m.from);
+      final canReactMsg = canReact && m.originTag == widget.id;
       rows.add(
         _Bubble(
           m,
@@ -1158,8 +1358,14 @@ class _ConversationState extends ConsumerState<ConversationScreen> {
                   m.delivery == 'not_delivered'
               ? () => _retry(m)
               : null,
-          onLongPress: () => _messageActions(m, who),
+          onLongPress: () => _messageActions(m, who, canReact: canReactMsg),
           onLinkTap: (link) => confirmAndOpenLink(context, ref, link),
+          onReactionTap: (emoji) => _showReactionsSheet(
+            m,
+            canReact: canReactMsg,
+            name: name,
+            initialEmoji: emoji,
+          ),
         ),
       );
     }
@@ -1248,6 +1454,7 @@ class _Bubble extends StatelessWidget {
     required this.onRetry,
     required this.onLongPress,
     required this.onLinkTap,
+    required this.onReactionTap,
   });
 
   final Message m;
@@ -1260,16 +1467,21 @@ class _Bubble extends StatelessWidget {
   final VoidCallback? onRetry;
   final VoidCallback onLongPress;
   final void Function(MessageLink link) onLinkTap;
+  final void Function(String emoji) onReactionTap;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final jumboSize = m.attachment == null && m.systemDivider == null
+        ? jumboEmojiFontSize(m.text)
+        : null;
+    final isJumbo = jumboSize != null;
     final (bg, fg) = m.mine
         ? (scheme.primaryContainer, scheme.onPrimaryContainer)
         : (scheme.surfaceContainerHigh, scheme.onSurface);
     final meta = theme.textTheme.labelSmall?.copyWith(
-      color: fg.withValues(alpha: 0.7),
+      color: isJumbo ? scheme.onSurfaceVariant : fg.withValues(alpha: 0.7),
     );
     final radius = bubbleRadius(layout.position, mine: m.mine);
     final firstOfRun =
@@ -1292,6 +1504,10 @@ class _Bubble extends StatelessWidget {
     final isLegacyUncached =
         (m.originTag != convId || convClosed) &&
         m.attachment?.localPath == null;
+    final reactionGroups = groupReactions(m.reactions);
+    final reactionsLabel = reactionGroups.isEmpty
+        ? null
+        : 'Reactions: ${reactionGroups.map((g) => g.items.length > 1 ? '${g.emoji} ${g.items.length}' : g.emoji).join(', ')}';
     return Align(
       alignment: m.mine ? Alignment.centerRight : Alignment.centerLeft,
       child: ConstrainedBox(
@@ -1300,112 +1516,391 @@ class _Bubble extends StatelessWidget {
         ),
         child: Padding(
           padding: EdgeInsets.only(top: firstOfRun ? Space.s : 2),
-          child: Semantics(
-            container: true,
-            excludeSemantics: true,
-            label: [
-              who,
-              ?mediaLabel,
-              if (m.text.isNotEmpty || mediaLabel == null) m.text,
-              time,
-              ?delivery,
-            ].join(', '),
-            button: onRetry != null,
-            onTap: onRetry,
-            onTapHint: onRetry == null ? null : 'retry',
-            onLongPress: onLongPress,
-            onLongPressHint: 'message options',
-            child: Material(
-              color: bg,
-              borderRadius: radius,
-              child: InkWell(
-                borderRadius: radius,
+          child: Column(
+            crossAxisAlignment: m.mine
+                ? CrossAxisAlignment.end
+                : CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Semantics(
+                container: true,
+                excludeSemantics: true,
+                label: [
+                  who,
+                  ?mediaLabel,
+                  if (m.text.isNotEmpty || mediaLabel == null) m.text,
+                  time,
+                  ?delivery,
+                  ?reactionsLabel,
+                ].join(', '),
+                button: onRetry != null,
                 onTap: onRetry,
+                onTapHint: onRetry == null ? null : 'retry',
                 onLongPress: onLongPress,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: Space.m,
-                    vertical: Space.s,
-                  ),
-                  child: IntrinsicWidth(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        if (showSender)
-                          Text(
-                            who,
-                            style: theme.textTheme.labelMedium?.copyWith(
-                              color: scheme.primary,
-                            ),
-                          ),
-                        if (m.attachment case final att?) ...[
-                          if (showSender) const SizedBox(height: Space.xs),
-                          if (isLegacyUncached)
-                            _LegacyMediaUnavailable(att.mediaKind, color: fg)
-                          else if (att.mediaKind == MediaKind.audio)
-                            VoiceNoteBubbleContent(
-                              key: ValueKey(attachmentMessage),
-                              message: attachmentMessage,
-                              mine: m.mine,
-                              attachment: att,
+                onLongPressHint: 'message options',
+                child: Material(
+                  color: isJumbo ? Colors.transparent : bg,
+                  borderRadius: radius,
+                  child: InkWell(
+                    borderRadius: radius,
+                    onTap: onRetry,
+                    onLongPress: onLongPress,
+                    child: Padding(
+                      padding: isJumbo
+                          ? const EdgeInsets.symmetric(
+                              horizontal: Space.xs,
+                              vertical: 2,
                             )
-                          else if (att.mediaKind == MediaKind.video)
-                            VideoBubbleContent(
-                              key: ValueKey(attachmentMessage),
-                              message: attachmentMessage,
-                              senderLabel: who,
-                              timeLabel: time,
-                              caption: m.text,
-                              attachment: att,
-                            )
-                          else
-                            PhotoBubbleContent(
-                              key: ValueKey(attachmentMessage),
-                              message: attachmentMessage,
-                              senderLabel: who,
-                              timeLabel: time,
-                              caption: m.text,
-                              attachment: att,
+                          : const EdgeInsets.symmetric(
+                              horizontal: Space.m,
+                              vertical: Space.s,
                             ),
-                        ],
-                        if (m.text.isNotEmpty || m.attachment == null) ...[
-                          if (m.attachment != null)
-                            const SizedBox(height: Space.xs),
-                          _BubbleText(
-                            text: m.text,
-                            color: fg,
-                            onLinkTap: onLinkTap,
-                          ),
-                        ],
-                        if (layout.showTime) ...[
-                          const SizedBox(height: 2),
-                          // A Row, not a Wrap: IntrinsicWidth counts a
-                          // Row's gap, so time and label stay on one line.
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.end,
-                            children: [
-                              Text(time, style: meta),
-                              if (layout.showLabel && delivery != null) ...[
-                                const SizedBox(width: Space.s),
-                                Flexible(
-                                  child: Text(
-                                    delivery,
-                                    style: m.delivery == 'not_delivered'
-                                        ? meta?.copyWith(color: scheme.error)
-                                        : meta,
-                                  ),
+                      child: IntrinsicWidth(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            if (showSender)
+                              Text(
+                                who,
+                                style: theme.textTheme.labelMedium?.copyWith(
+                                  color: scheme.primary,
                                 ),
-                              ],
+                              ),
+                            if (m.attachment case final att?) ...[
+                              if (showSender) const SizedBox(height: Space.xs),
+                              if (isLegacyUncached)
+                                _LegacyMediaUnavailable(
+                                  att.mediaKind,
+                                  color: fg,
+                                )
+                              else if (att.mediaKind == MediaKind.audio)
+                                VoiceNoteBubbleContent(
+                                  key: ValueKey(attachmentMessage),
+                                  message: attachmentMessage,
+                                  mine: m.mine,
+                                  attachment: att,
+                                )
+                              else if (att.mediaKind == MediaKind.video)
+                                VideoBubbleContent(
+                                  key: ValueKey(attachmentMessage),
+                                  message: attachmentMessage,
+                                  senderLabel: who,
+                                  timeLabel: time,
+                                  caption: m.text,
+                                  attachment: att,
+                                )
+                              else
+                                PhotoBubbleContent(
+                                  key: ValueKey(attachmentMessage),
+                                  message: attachmentMessage,
+                                  senderLabel: who,
+                                  timeLabel: time,
+                                  caption: m.text,
+                                  attachment: att,
+                                ),
                             ],
-                          ),
-                        ],
-                      ],
+                            if (m.text.isNotEmpty || m.attachment == null) ...[
+                              if (m.attachment != null)
+                                const SizedBox(height: Space.xs),
+                              if (isJumbo)
+                                Text(
+                                  m.text.trim(),
+                                  key: ValueKey('jumbo emoji ${messageKey(m)}'),
+                                  textAlign: m.mine
+                                      ? TextAlign.end
+                                      : TextAlign.start,
+                                  style: TextStyle(
+                                    fontSize: jumboSize,
+                                    height: 1.15,
+                                  ),
+                                )
+                              else
+                                _BubbleText(
+                                  text: m.text,
+                                  color: fg,
+                                  onLinkTap: onLinkTap,
+                                ),
+                            ],
+                            if (layout.showTime) ...[
+                              const SizedBox(height: 2),
+                              // A Row, not a Wrap: IntrinsicWidth counts a
+                              // Row's gap, so time and label stay on one line.
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.end,
+                                children: [
+                                  Text(time, style: meta),
+                                  if (layout.showLabel && delivery != null) ...[
+                                    const SizedBox(width: Space.s),
+                                    Flexible(
+                                      child: Text(
+                                        delivery,
+                                        style: m.delivery == 'not_delivered'
+                                            ? meta?.copyWith(
+                                                color: scheme.error,
+                                              )
+                                            : meta,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
                     ),
                   ),
                 ),
               ),
+              if (reactionGroups.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: Space.xs, bottom: 2),
+                  child: Wrap(
+                    alignment: m.mine ? WrapAlignment.end : WrapAlignment.start,
+                    spacing: Space.xs,
+                    runSpacing: Space.xs,
+                    children: [
+                      for (final g in reactionGroups)
+                        _ReactionPill(
+                          key: ValueKey(
+                            'reaction pill ${messageKey(m)} ${g.emoji}',
+                          ),
+                          group: g,
+                          onTap: () => onReactionTap(g.emoji),
+                        ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _QuickReactionButton extends StatelessWidget {
+  const _QuickReactionButton({
+    super.key,
+    required this.emoji,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String emoji;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: selected ? 'Remove $emoji reaction' : 'React with $emoji',
+      child: Material(
+        color: selected
+            ? scheme.primaryContainer
+            : scheme.surfaceContainerHigh,
+        shape: CircleBorder(
+          side: selected
+              ? BorderSide(color: scheme.primary, width: 1.5)
+              : BorderSide.none,
+        ),
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          onTap: onTap,
+          child: SizedBox(
+            width: 42,
+            height: 42,
+            child: Center(
+              child: CenteredEmoji(emoji, size: 22, maxWidth: 34),
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ReactionPill extends StatelessWidget {
+  const _ReactionPill({super.key, required this.group, required this.onTap});
+
+  final ReactionGroup group;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final count = group.items.length;
+    return Semantics(
+      button: true,
+      label:
+          '${group.emoji} reaction, ${count == 1 ? '1 person' : '$count people'}',
+      hint: 'View who reacted',
+      child: Material(
+        color: group.includesMe
+            ? scheme.primaryContainer
+            : scheme.surfaceContainerHighest,
+        shape: StadiumBorder(
+          side: BorderSide(
+            color: group.includesMe ? scheme.primary : scheme.outlineVariant,
+            width: group.includesMe ? 1.25 : 1,
+          ),
+        ),
+        child: InkWell(
+          customBorder: const StadiumBorder(),
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 88),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: Space.s,
+                vertical: 3,
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      group.emoji,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 15, height: 1.1),
+                    ),
+                  ),
+                  if (count > 1) ...[
+                    const SizedBox(width: 4),
+                    Text(
+                      '$count',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: group.includesMe
+                            ? scheme.onPrimaryContainer
+                            : scheme.onSurfaceVariant,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ReactionsSheet extends StatefulWidget {
+  const _ReactionsSheet({
+    required this.reactions,
+    required this.canReact,
+    required this.name,
+    this.initialEmoji,
+  });
+
+  final List<Reaction> reactions;
+  final bool canReact;
+  final String Function(String from) name;
+  final String? initialEmoji;
+
+  @override
+  State<_ReactionsSheet> createState() => _ReactionsSheetState();
+}
+
+class _ReactionsSheetState extends State<_ReactionsSheet> {
+  String? _filter;
+
+  @override
+  void initState() {
+    super.initState();
+    final groups = groupReactions(widget.reactions);
+    if (groups.length > 1 &&
+        widget.initialEmoji != null &&
+        groups.any((g) => g.emoji == widget.initialEmoji)) {
+      _filter = widget.initialEmoji;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final groups = groupReactions(widget.reactions);
+    final shown = _filter == null
+        ? widget.reactions
+        : widget.reactions.where((r) => r.emoji == _filter).toList();
+    return SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * 0.6,
+        ),
+        child: Column(
+          key: const Key('reactions sheet'),
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(Space.l, 0, Space.l, Space.s),
+              child: Text(
+                'Reactions (${widget.reactions.length})',
+                style: theme.textTheme.titleMedium,
+              ),
+            ),
+            if (groups.length > 1)
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.fromLTRB(
+                  Space.l,
+                  0,
+                  Space.l,
+                  Space.s,
+                ),
+                child: Row(
+                  children: [
+                    FilterChip(
+                      key: const Key('reaction filter all'),
+                      selected: _filter == null,
+                      showCheckmark: false,
+                      label: Text('All ${widget.reactions.length}'),
+                      onSelected: (_) => setState(() => _filter = null),
+                    ),
+                    for (final g in groups) ...[
+                      const SizedBox(width: Space.xs),
+                      FilterChip(
+                        key: ValueKey('reaction filter ${g.emoji}'),
+                        selected: _filter == g.emoji,
+                        showCheckmark: false,
+                        label: Text('${g.emoji} ${g.items.length}'),
+                        onSelected: (_) => setState(() => _filter = g.emoji),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            Flexible(
+              child: ListView.builder(
+                shrinkWrap: true,
+                padding: const EdgeInsets.only(bottom: Space.m),
+                itemCount: shown.length,
+                itemBuilder: (context, i) {
+                  final r = shown[i];
+                  final label = r.mine ? 'You' : widget.name(r.from);
+                  final removable = r.mine && widget.canReact;
+                  return ListTile(
+                    key: ValueKey('reactor ${r.from}'),
+                    leading: MemberAvatar(id: r.from, label: label),
+                    title: Text(label),
+                    subtitle: removable ? const Text('Tap to remove') : null,
+                    trailing: CenteredEmoji(r.emoji, size: 22, maxWidth: 64),
+                    onTap: removable
+                        ? () => Navigator.of(context).pop(true)
+                        : null,
+                  );
+                },
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -1626,22 +2121,13 @@ class _ShareState extends ConsumerState<ShareScreen> {
             ),
             if (showNetworkMode) ...[
               const SizedBox(height: Space.m),
-              SegmentedButton<int>(
+              InviteTtlPicker(
                 key: const Key('share ttl picker'),
-                segments: [
-                  for (final (secs, label) in inviteTtlOptions)
-                    ButtonSegment<int>(value: secs, label: Text(label)),
-                ],
-                selected: {_ttlS},
-                showSelectedIcon: false,
-                onSelectionChanged: (sel) {
-                  final next = sel.first;
-                  if (next == _ttlS) return;
-                  setState(() {
-                    _ttlS = next;
-                    _offer = _make();
-                  });
-                },
+                selected: _ttlS,
+                onChanged: (next) => setState(() {
+                  _ttlS = next;
+                  _offer = _make();
+                }),
               ),
             ],
             const SizedBox(height: Space.l),
@@ -1683,7 +2169,7 @@ class _ShareState extends ConsumerState<ShareScreen> {
                               '${inviteTtlPhrase(_ttlS)}.'
                         : 'Someone on the same network scans this code, or '
                               'pastes the invite, to ask to join. It works for '
-                              '10 minutes.',
+                              '24 hours.',
                     textAlign: TextAlign.center,
                     style: Theme.of(context).textTheme.bodyMedium,
                   ),
@@ -2116,7 +2602,17 @@ class MembersScreen extends ConsumerWidget {
             ),
             title: const Text('Mailboxes'),
             subtitle: Text(
-              mailboxSummary(conv.mailboxes, peers: peers, issuer: issuer),
+              mailboxSummary(
+                conv.mailboxes,
+                peers: peers,
+                issuer: issuer,
+                unconfirmed: conv.isAdmin && !conv.closed
+                    ? conv.unconfirmedMailboxes
+                    : const [],
+                fullRefused: conv.isAdmin && !conv.closed
+                    ? conv.fullRefusedMailboxes
+                    : const [],
+              ),
             ),
             trailing: const Icon(Icons.chevron_right),
             onTap: () => Navigator.of(context).push(
@@ -2349,6 +2845,135 @@ class _RejoinBanner extends StatelessWidget {
               key: const Key('retry rejoin'),
               onPressed: onRejoin,
               child: Text(rejoining ? 'Retry' : 'Rejoin'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Inline banner shown in [ConversationScreen] when an admin's mailbox refused
+/// `Join` as full and was automatically removed.
+class _MailboxFullBanner extends StatelessWidget {
+  const _MailboxFullBanner({
+    required this.mailboxes,
+    required this.peers,
+    required this.issuer,
+    required this.onOpenMailboxes,
+    required this.onDismiss,
+  });
+
+  final List<String> mailboxes;
+  final List<Peer> peers;
+  final String? issuer;
+  final VoidCallback onOpenMailboxes;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final names = fullRefusedNames(mailboxes, peers: peers, issuer: issuer);
+    final text = mailboxes.length == 1
+        ? '$names mailbox was full and removed'
+        : '$names mailboxes were full and removed';
+    return Material(
+      key: const Key('mailbox full banner'),
+      color: scheme.errorContainer,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: Space.m,
+          vertical: Space.s,
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Icon(
+              Icons.warning_amber_rounded,
+              size: 20,
+              color: scheme.onErrorContainer,
+            ),
+            const SizedBox(width: Space.s),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    text,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onErrorContainer,
+                    ),
+                  ),
+                  OverflowBar(
+                    alignment: MainAxisAlignment.end,
+                    overflowAlignment: OverflowBarAlignment.end,
+                    spacing: Space.xs,
+                    children: [
+                      TextButton(
+                        key: const Key('dismiss mailbox full banner'),
+                        style: TextButton.styleFrom(
+                          foregroundColor: scheme.onErrorContainer,
+                        ),
+                        onPressed: onDismiss,
+                        child: const Text('Dismiss'),
+                      ),
+                      FilledButton.tonal(
+                        key: const Key('open mailboxes from banner'),
+                        onPressed: onOpenMailboxes,
+                        child: const Text('Mailboxes'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Inline banner shown in [ConversationScreen] when an admin has stalled
+/// outgoing sends and every listed mailbox is still unconfirmed.
+class _MailboxWaitingBanner extends StatelessWidget {
+  const _MailboxWaitingBanner({required this.onOpenMailboxes});
+
+  final VoidCallback onOpenMailboxes;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Material(
+      key: const Key('mailbox waiting banner'),
+      color: scheme.secondaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: Space.m,
+          vertical: Space.s,
+        ),
+        child: Row(
+          children: [
+            Icon(
+              Icons.sync,
+              size: 20,
+              color: scheme.onSecondaryContainer,
+            ),
+            const SizedBox(width: Space.s),
+            Expanded(
+              child: Text(
+                'Waiting for mailbox server — retrying automatically',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSecondaryContainer,
+                ),
+              ),
+            ),
+            TextButton(
+              key: const Key('open mailboxes from banner'),
+              onPressed: onOpenMailboxes,
+              child: const Text('Mailboxes'),
             ),
           ],
         ),
@@ -2610,12 +3235,6 @@ Future<void> _rehomeLiveConversation(
       'existing history stays stitched in this chat.',
     );
   }
-  if (conv.hasMailbox) {
-    buffer.write(
-      '\n\nNote: if your home server uses strict group allowlisting, you '
-      'will need to approve the new group tag (shown in Members).',
-    );
-  }
 
   // A post-quantum group's replacement always is one too.
   final canUpgrade =
@@ -2708,7 +3327,6 @@ Future<void> _rehomeArchivedConversation(
     context: context,
     builder: (_) => _ArchivedRehomeDialog(
       me: me,
-      hasMailbox: conv.hasMailbox,
       fromHistory: fromHistory,
       otherKnown: otherKnown,
       names: names,
@@ -2738,7 +3356,6 @@ Future<void> _rehomeArchivedConversation(
 class _ArchivedRehomeDialog extends StatefulWidget {
   const _ArchivedRehomeDialog({
     required this.me,
-    required this.hasMailbox,
     required this.fromHistory,
     required this.otherKnown,
     required this.names,
@@ -2746,7 +3363,6 @@ class _ArchivedRehomeDialog extends StatefulWidget {
   });
 
   final Me me;
-  final bool hasMailbox;
   final List<String> fromHistory;
   final List<String> otherKnown;
   final Map<String, String> names;
@@ -2842,16 +3458,6 @@ class _ArchivedRehomeDialogState extends State<_ArchivedRehomeDialog> {
                 'after your backup.',
                 style: theme.textTheme.bodySmall,
               ),
-              if (widget.hasMailbox) ...[
-                const SizedBox(height: Space.s),
-                Text(
-                  'Note: if your home server uses strict group allowlisting, '
-                  'approve the new group tag shown in Members.',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
               const SizedBox(height: Space.m),
               if (allIds.isEmpty)
                 Text(

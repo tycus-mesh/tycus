@@ -13,7 +13,7 @@ How a node's identity, network enrollment, and chat state are exported into a si
   - network enrollment: the origination public key, this node's credential chain ([enroll.md](enroll.md) §2), its inviter and enrolled peers, its radio media (link keys and radio parameters, [enroll.md](enroll.md) §4), its permanent network revocation records, and the highest invitation serial known to the issuer at export;
   - monotonic counters needed to resume safely: the node's message-id counter (`next_msg`) and the highest radio interface boot epoch (`max_boot`);
   - network group membership: local subscriptions, mailbox lists, pull cursors, publish capabilities, and group revocations (excluding `mailbox_log` and `app_requests`);
-  - for nodes with chat state: display name and counter, known member names, conversations, group metadata/avatars, local message history, deletion tombstones, and rejoin proofs (`joins`) for member conversations.
+  - for nodes with chat state: display name and counter, known member names, conversations, group metadata/avatars, local message history, message reactions, deletion tombstones, and rejoin proofs (`joins`) for member conversations.
 - **What does not travel:**
   - pending enrollment invitations and same-key redemption retries. After restoring the issuer, issue a new invitation to anyone who still needs to enroll. Existing credentials continue to work subject to the restored revocation state;
   - ephemeral node custody, outbox, inbox, dedup (`seen`), retained messages, trees, verified capability caches, and pending timers (equivalent to a state reset);
@@ -91,7 +91,7 @@ The decrypted (and decompressed) plaintext is a single deterministic CBOR map (R
 Before embedding `chat.db` into key `11`:
 
 1. Take a consistent point-in-time snapshot of `chat.db` into a private temporary file (mode `0600`, `secure_delete = ON`). When `chat.db` is encrypted at rest ([vault.md](vault.md) §4.2), snapshot into an ephemeral encrypted copy first, sanitize and `VACUUM`, and emit plaintext SQLite via `sqlcipher_export` only immediately before STREAM encryption so pre-sanitized OpenMLS secrets never sit on disk in plaintext.
-2. Strip OpenMLS group state and all private key material. Keep conversation metadata (including local `replaces_tag` / `superseded_by` re-home links), history, deletion records and member rejoin proofs.
+2. Strip OpenMLS group state and all private key material. Keep conversation metadata (including local `replaces_tag` / `superseded_by` re-home links), history, message reactions, deletion records and member rejoin proofs.
 3. Mark the admin's conversations closed in the snapshot. Discard their chat offers, roster-scoped offer bindings, pending migration notices, staged member key-rotation updates, admin mailbox capability tracking, and cached Welcomes.
 4. Clear ephemeral actions, pending messages, pending self-update key-rotation state, the pending daemon acknowledgment, and diagnostics (both on export and defensively on import). An outgoing message still waiting for delivery is marked not delivered, in every conversation. Recovery must never send queued work from the snapshot.
 5. Run `VACUUM` on the temporary copy to remove deleted secret pages from the exported bytes, then remove the temporary file.

@@ -160,6 +160,8 @@ mod gateways;
 mod ingress;
 mod links;
 pub(crate) mod mailbox;
+#[cfg(feature = "push")]
+mod push;
 mod requests;
 mod sink;
 mod step;
@@ -168,6 +170,8 @@ mod transport;
 pub use enroll::create_medium;
 pub use ingress::{MAX_GROUP_PAYLOAD, MAX_UNICAST, UNICAST_TTL_S};
 pub use links::Link;
+#[cfg(feature = "push")]
+pub use push::{PushDispatcher, PushOutcome};
 
 use ingress::Budgets;
 use links::{CoreNumbers, LoraCores, load_links};
@@ -249,6 +253,23 @@ enum Event<X> {
         req: crate::admin::CreateInviteReq,
         reply: oneshot::Sender<crate::admin::AdminReply>,
     },
+    /// An enrolled node registered or unregistered its wake-up push endpoint
+    /// over `msg-push/1`.
+    #[cfg(feature = "push")]
+    PushReq {
+        requester: NodeId,
+        admitted: crate::quic::Admitted,
+        req: crate::push::PushReq,
+        reply: oneshot::Sender<crate::push::PushReply>,
+    },
+    /// Result of an asynchronous outbound push dispatch from `PushManager`.
+    #[cfg(feature = "push")]
+    PushResult {
+        node: NodeId,
+        url: String,
+        auth_token: String,
+        outcome: push::PushOutcome,
+    },
     /// An attempt ([`Transport::send`]) came back.
     HopDone(HopDone),
     /// An announce for stream neighbor `peer` from `origin`
@@ -281,6 +302,9 @@ enum Event<X> {
     /// The host network changed or the mobile app resumed from background
     /// ([`Embedded::network_changed`]).
     NetworkChanged(Reply<()>),
+    /// Pause or resume QUIC links and dialers without affecting LoRa radios
+    /// ([`Embedded::set_quic_suspended`]).
+    SetQuicSuspended(bool, Reply<()>),
 }
 
 /// The answer to the application's request about its radios: an error
@@ -427,6 +451,12 @@ struct Daemon<T: Transport> {
     enroller: Enroller<T::Event>,
     /// Delegated admin requests to our issuer over `msg-admin/1`.
     admin_dialer: transport::quic::AdminDialer,
+    /// Outbound `msg-push/1` registration dialer.
+    #[cfg(feature = "push")]
+    push_dialer: transport::quic::PushDialer,
+    /// Home server wake-up push registry and worker (present when `cfg.mailbox.is_some()`).
+    #[cfg(feature = "push")]
+    push: Option<push::PushManager>,
     /// Whether the enrollment listener takes connections (an invite is
     /// open, or a used one is inside its retry window).
     enroll_open: Arc<std::sync::atomic::AtomicBool>,
@@ -468,6 +498,8 @@ struct Daemon<T: Transport> {
     events: mpsc::UnboundedSender<Event<T::Event>>,
     /// The member's pull rounds under way, by group (`mailbox`).
     pulls: BTreeMap<GroupTag, mailbox::Round>,
+    /// Bounded retries scheduled for groups whose pull round failed (`mailbox`).
+    pull_retries: mailbox::PullRetries,
     /// In-flight mailbox `Sink::read` jobs queued on the store thread.
     inflight_mailbox_reads: usize,
     /// Gateways whose dial failed, not chosen again until then
@@ -494,6 +526,8 @@ struct Daemon<T: Transport> {
     /// next-hop switches without scanning the route table on every step.
     issuer_id: Option<NodeId>,
     last_issuer_hop: Option<NodeId>,
+    /// Whether QUIC links and dialers are suspended (mobile background).
+    quic_suspended: bool,
 }
 
 /// Pre-unlocked vault credentials supplied to [`run_with_vault`] / [`spawn_with_vault`]
@@ -533,6 +567,8 @@ fn run_inner(
         clock_started.clone(),
         status_seq,
         vault,
+        #[cfg(feature = "push")]
+        None,
     ));
     rt.shutdown_timeout(Duration::from_secs(1));
     if clock_started.load(Ordering::Acquire) {
@@ -580,8 +616,12 @@ impl Embedded {
     }
 
     /// A connection as application `app`, over an in-process socket pair
-    /// (spec/app.md §7, in-process connections).
+    /// (spec/app.md §7, in-process connections). No kernel read timeout is
+    /// set: both ends live in this process, daemon RPCs enforce their own
+    /// timeouts, and a `SO_RCVTIMEO` can expire while a mobile process is
+    /// suspended in the background.
     pub fn connect(&self, app: &str) -> Result<crate::app::Client> {
+        ensure!(!self.events.is_closed(), "node stopped");
         let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
         requests::serve_client(theirs, self.events.clone());
         crate::app::Client::from_stream(ours, app)
@@ -661,6 +701,14 @@ impl Embedded {
         self.ask(Event::NetworkChanged)
     }
 
+    /// Pause or resume QUIC links and dialers (mobile background lifecycle)
+    /// without affecting LoRa radios. Suspending sends immediate
+    /// `CONNECTION_CLOSE` frames so the home server observes the device as
+    /// offline without waiting for `IDLE_TIMEOUT`.
+    pub fn set_quic_suspended(&self, suspended: bool) -> Result<()> {
+        self.ask(|r| Event::SetQuicSuspended(suspended, r))
+    }
+
     /// Gracefully stop the embedded node and wait for its daemon thread,
     /// storage sink, network tasks, and node clock to finish tearing down so
     /// another node can be spawned in the same process. Idempotent.
@@ -684,13 +732,35 @@ impl Embedded {
 /// (and reset the node clock) before spawning another node in the same process.
 /// If it stops on an error, its connections fail with "node stopped".
 pub fn spawn(cfg: NodeConfig, paths: Paths) -> Result<Embedded> {
-    spawn_inner(cfg, paths, None)
+    spawn_inner(
+        cfg,
+        paths,
+        None,
+        #[cfg(feature = "push")]
+        None,
+    )
+}
+
+/// Start an embedded node with a custom push notification dispatcher for tests.
+#[cfg(all(feature = "push", feature = "test-support"))]
+pub fn spawn_with_push_dispatcher(
+    cfg: NodeConfig,
+    paths: Paths,
+    dispatcher: Arc<dyn PushDispatcher>,
+) -> Result<Embedded> {
+    spawn_inner(cfg, paths, None, Some(dispatcher))
 }
 
 /// Start an embedded node backed by an unlocked local vault (spec/vault.md).
 #[cfg(feature = "at-rest")]
 pub fn spawn_with_vault(cfg: NodeConfig, paths: Paths, vault: VaultCreds) -> Result<Embedded> {
-    spawn_inner(cfg, paths, Some(vault))
+    spawn_inner(
+        cfg,
+        paths,
+        Some(vault),
+        #[cfg(feature = "push")]
+        None,
+    )
 }
 
 fn spawn_inner(
@@ -698,6 +768,7 @@ fn spawn_inner(
     paths: Paths,
     #[cfg(feature = "at-rest")] vault: Option<VaultCreds>,
     #[cfg(not(feature = "at-rest"))] vault: Option<()>,
+    #[cfg(feature = "push")] push_dispatcher: Option<Arc<dyn PushDispatcher>>,
 ) -> Result<Embedded> {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let (stop_tx, stop_rx) = oneshot::channel();
@@ -723,6 +794,8 @@ fn spawn_inner(
                         clock_started.clone(),
                         status_seq_bg,
                         vault,
+                        #[cfg(feature = "push")]
+                        push_dispatcher,
                     ));
                     rt.shutdown_timeout(Duration::from_secs(1));
                     r
@@ -759,6 +832,7 @@ fn spawn_inner(
 }
 
 /// Run the node.
+#[allow(clippy::too_many_arguments)]
 async fn run_async(
     cfg: NodeConfig,
     paths: Paths,
@@ -767,6 +841,7 @@ async fn run_async(
     status_seq: Arc<AtomicUsize>,
     #[cfg(feature = "at-rest")] vault: Option<VaultCreds>,
     #[cfg(not(feature = "at-rest"))] vault: Option<()>,
+    #[cfg(feature = "push")] push_dispatcher: Option<Arc<dyn PushDispatcher>>,
 ) -> Result<()> {
     let embedded = matches!(mode, Mode::Embedded { .. });
     create_data_dir(&paths.data)?;
@@ -812,7 +887,7 @@ async fn run_async(
     let mut numbers = CoreNumbers::default();
     let lora: LoraCores = cfg
         .lora_interfaces()
-        .zip(cfg.resolve_lora(&store.media()?, &key.node_id())?)
+        .zip(cfg.resolve_lora(&store.media()?)?)
         .map(|(l, settings)| {
             let id = l.id.clone();
             (numbers.take(), links::Lora { id, settings })
@@ -926,6 +1001,17 @@ async fn run_async(
     let net = Net::new(quic, radios, key.clone(), embedded, tx.clone());
     let wall_s = (clock::wall_us() / SEC) as i64;
     store.prune_invites(wall_s)?;
+    #[cfg(feature = "push")]
+    let push = {
+        store.step(|t| t.prune_revoked_push_endpoints())?;
+        if cfg.mailbox.is_some() {
+            let initial = store.push_endpoints_all()?;
+            let dispatcher = push_dispatcher.unwrap_or_else(|| Arc::new(push::HttpsPushDispatcher));
+            Some(push::PushManager::new(initial, dispatcher, tx.clone()))
+        } else {
+            None
+        }
+    };
     let invites = store.invites()?;
     let delegated_enroll_paused =
         origination == Some(key.public()) && store.delegated_enroll_paused()?;
@@ -956,6 +1042,10 @@ async fn run_async(
         link_idx,
         enroller: net.quic.enroller(),
         admin_dialer: net.quic.admin_dialer(),
+        #[cfg(feature = "push")]
+        push_dialer: net.quic.push_dialer(),
+        #[cfg(feature = "push")]
+        push,
         net,
         enroll_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         network,
@@ -984,6 +1074,7 @@ async fn run_async(
         probe: None,
         events: tx.clone(),
         pulls: BTreeMap::new(),
+        pull_retries: mailbox::PullRetries::default(),
         inflight_mailbox_reads: 0,
         gateway_skip: BTreeMap::new(),
         dialing_gateways: BTreeMap::new(),
@@ -995,6 +1086,7 @@ async fn run_async(
         status_seq,
         issuer_id,
         last_issuer_hop: None,
+        quic_suspended: false,
     };
     #[cfg(feature = "blobs")]
     if let Some(blobs) = &d.blob_store {
@@ -1031,11 +1123,12 @@ async fn run_async(
     })?;
     // This node's announce, at start (spec/net.md, Routing, Timing):
     // stored, it goes to each link as it comes up.
-    let offer = (d.cfg.public.clone(), d.cfg.services.clone());
+    let (addr, services, gw_cred) = d.announce_offer();
     d.step(None, |n, env| {
+        mailbox::drop_revoked_admins(n, env)?;
         n.restore_subscriptions(env)?;
         n.routes_changed(env)?;
-        n.set_announce(env, offer.0, offer.1)?;
+        n.set_announce(env, addr, services, gw_cred.as_ref())?;
         n.announce(env)
     })?;
 
@@ -1114,6 +1207,10 @@ async fn run_async(
     }
     #[cfg(feature = "blobs")]
     d.blobs.shutdown();
+    #[cfg(feature = "push")]
+    if let Some(p) = &mut d.push {
+        p.shutdown();
+    }
     d.net.shutdown();
     if r.is_ok() {
         // Write what is queued before exiting (a failed run exits at once:
@@ -1318,6 +1415,14 @@ impl<T: Transport> Daemon<T> {
         self.links.iter().any(|l| l.peer() == peer && self.live(l))
     }
 
+    /// Enqueue a wake-up push alert for `dest` if push is enabled.
+    #[cfg(feature = "push")]
+    pub(super) fn notify_push_unicast(&mut self, dest: NodeId) {
+        if let Some(push) = self.push.as_mut() {
+            push.notify_unicast(dest);
+        }
+    }
+
     /// Whether link `l` is live: a stream link, or a datagram link on an
     /// interface the node has. Link numbers are this run's, and are never
     /// given again: the links of an interface removed while the node runs
@@ -1350,6 +1455,20 @@ impl<T: Transport> Daemon<T> {
     /// and closes the links whose chain names one.
     fn commit_step(&mut self, mut fx: Effects, crash: Option<Crash>) -> Result<()> {
         let revoked = std::mem::take(&mut fx.net_revoked);
+        #[cfg(feature = "push")]
+        let push_group_logged = std::mem::take(&mut fx.push_group_logged);
+        #[cfg(feature = "push")]
+        let push_unicast = std::mem::take(&mut fx.push_unicast);
+        #[cfg(feature = "push")]
+        if !revoked.is_empty() {
+            let revoked_db = revoked.clone();
+            fx.writes.push(Box::new(move |t| {
+                for id in &revoked_db {
+                    t.delete_push_endpoint(id)?;
+                }
+                Ok(())
+            }));
+        }
         #[cfg(feature = "blobs")]
         let group_revoked = fx.group_revoked;
         let bound = std::mem::take(&mut fx.bound);
@@ -1400,6 +1519,21 @@ impl<T: Transport> Daemon<T> {
             for id in revoked {
                 log!("{id:?} is revoked from the network");
                 self.net.close_revoked(id);
+                #[cfg(feature = "blobs")]
+                self.blobs.close_revoked(id);
+                #[cfg(feature = "push")]
+                if let Some(push) = self.push.as_mut() {
+                    push.remove_revoked(id);
+                }
+            }
+        }
+        #[cfg(feature = "push")]
+        if let Some(push) = self.push.as_mut() {
+            for (tag, src) in push_group_logged {
+                push.notify_group(tag, src);
+            }
+            for dest in push_unicast {
+                push.notify_unicast(dest);
             }
         }
         // A route to a group's mailbox appeared or vanished (spec/mailbox.md §6).
@@ -1507,10 +1641,13 @@ impl<T: Transport> Daemon<T> {
             links: &self.links,
             lora: &self.lora,
         };
-        let tries = sched.next_try(|peer, len| {
+        let stream_tries = sched.next_try(|peer, len| {
+            path_now(node, links, net, peer, len).filter(|l| links.links[*l].is_stream())
+        });
+        let datagram_tries = sched.next_try_capped(1, |peer, len| {
             path_now(node, links, net, peer, len).filter(|l| {
                 let link = &links.links[*l];
-                link.is_stream() || net.free(&link.id().iface)
+                !link.is_stream() && net.free(&link.id().iface)
             })
         });
         [
@@ -1519,7 +1656,8 @@ impl<T: Transport> Daemon<T> {
             self.next_pull_deadline(),
             self.next_enroll_deadline(),
             self.waiters.iter().map(|(at, ..)| *at).min(),
-            tries,
+            stream_tries,
+            datagram_tries,
             sched.next_expiry(),
         ]
         .into_iter()
@@ -1740,7 +1878,7 @@ impl<T: Transport> Daemon<T> {
                         lora: &self.lora,
                     };
                     let sched = self.engine.sched.outside_step()?;
-                    let polled = sched.poll_one_with_peers(now, |peer, len| {
+                    let polled = sched.poll_one_with_peers_capped(now, 1, |peer, len| {
                         path_now(node, links, net, peer, len)
                             .filter(|l| links.links[*l].id().iface == iface)
                     });
@@ -1869,6 +2007,8 @@ impl<T: Transport> Daemon<T> {
                 | Event::Enroll { .. }
                 | Event::AdminInvite { .. }
         );
+        #[cfg(feature = "push")]
+        let input = input || matches!(ev, Event::PushReq { .. });
         if input && (self.engine.pressured() || !self.deferred.is_empty()) {
             self.pipeline.deferred += 1;
             self.deferred.push_back(ev);
@@ -1948,6 +2088,39 @@ impl<T: Transport> Daemon<T> {
                 let _ = reply.send(resp);
                 Ok(())
             }
+            #[cfg(feature = "push")]
+            Event::PushReq {
+                requester,
+                admitted,
+                req,
+                reply,
+            } => {
+                if reply.is_closed() {
+                    return Ok(());
+                }
+                let resp = self.on_push_req(requester, &admitted, req);
+                let _ = reply.send(resp);
+                Ok(())
+            }
+            #[cfg(feature = "push")]
+            Event::PushResult {
+                node,
+                url,
+                auth_token,
+                outcome,
+            } => {
+                let remove_db = self
+                    .push
+                    .as_mut()
+                    .is_some_and(|p| p.on_result(node, &url, &auth_token, outcome));
+                if remove_db {
+                    self.write_rows(Box::new(move |t| {
+                        t.delete_push_endpoint_if_matches(&node, &url, &auth_token)?;
+                        Ok(())
+                    }))?;
+                }
+                Ok(())
+            }
             Event::App(app, req, reply) => self.on_app(app, req, reply),
             Event::Mailbox(a) => self.on_mailbox_answer(a),
             #[cfg(feature = "blobs")]
@@ -1957,9 +2130,14 @@ impl<T: Transport> Daemon<T> {
                 right,
                 reply,
             } => {
+                let node = &self.engine.state.node;
+                let admin = NodeId(identity::node_id_of(&cap.admin_pub));
                 let verdict = if !self.serves(tag) {
                     crate::blob::BlobAuthResult::NotServed
-                } else if self.engine.state.node.is_revoked(tag, &cap, right) {
+                } else if node.is_revoked(tag, &cap, right)
+                    || node.net_revoked.contains_key(&cap.node)
+                    || node.net_revoked.contains_key(&admin)
+                {
                     crate::blob::BlobAuthResult::Revoked
                 } else {
                     crate::blob::BlobAuthResult::Allowed
@@ -2006,6 +2184,11 @@ impl<T: Transport> Daemon<T> {
                 let _ = reply.send(r.map_err(|e| format!("{e:#}")));
                 Ok(())
             }
+            Event::SetQuicSuspended(suspended, reply) => {
+                let r = self.on_set_quic_suspended(suspended);
+                let _ = reply.send(r.map_err(|e| format!("{e:#}")));
+                Ok(())
+            }
         }
     }
 
@@ -2028,6 +2211,25 @@ impl<T: Transport> Daemon<T> {
         }
     }
 
+    /// Addresses currently held by other local LoRa interfaces on `medium`
+    /// (excluding `exclude_core`, if any).
+    fn used_addrs_on_medium(
+        &self,
+        medium: &str,
+        exclude_core: Option<usize>,
+    ) -> Vec<mesh_link::Addr> {
+        self.lora
+            .iter()
+            .filter(|(c, _)| Some(**c) != exclude_core)
+            .filter_map(|(_, lora)| match self.cfg.interface(&lora.id) {
+                Some(crate::config::Interface::Lora(l)) if l.medium == medium => {
+                    Some(lora.settings.addr)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The configuration with LoRa interface line `l` in place of the one
     /// of its name (`replace`), or added, checked as the configuration
     /// file is ([`NodeConfig::parse`]), and its settings resolved with
@@ -2036,11 +2238,11 @@ impl<T: Transport> Daemon<T> {
         &self,
         l: &crate::config::LoraInterface,
         media: &[crate::invite::Medium],
-        replace: bool,
+        replace_core: Option<usize>,
     ) -> Result<(NodeConfig, crate::config::LoraSettings)> {
         let mut cfg = self.cfg.clone();
         let line = crate::config::Interface::Lora(l.clone());
-        if replace {
+        if replace_core.is_some() {
             for i in &mut cfg.interfaces {
                 if *i.id() == l.id {
                     *i = line.clone();
@@ -2054,7 +2256,36 @@ impl<T: Transport> Daemon<T> {
             .lora_interfaces()
             .position(|m| m.id == l.id)
             .expect("the line is in it");
-        let s = cfg.resolve_lora(media, &self.key.node_id())?.swap_remove(k);
+        let mut s = cfg.resolve_lora(media)?.swap_remove(k);
+        let used = self.used_addrs_on_medium(&l.medium, replace_core);
+        match l.addr {
+            Some(a) => {
+                ensure!(
+                    !used.contains(&a),
+                    "interface {} shares address {a} on medium {} with another interface",
+                    l.id,
+                    l.medium
+                );
+            }
+            None => {
+                // Keep the active ephemeral address across same-medium settings
+                // changes so `same_link` can resume when only txp/off/cost
+                // changed; a fresh start will draw a new random address.
+                let keep_prev = replace_core.and_then(|core| {
+                    let Some(crate::config::Interface::Lora(was)) = self.cfg.interface(&l.id)
+                    else {
+                        return None;
+                    };
+                    (was.addr.is_none() && was.medium == l.medium)
+                        .then(|| self.lora[&core].settings.addr)
+                        .filter(|a| !used.contains(a))
+                });
+                s.addr = match keep_prev {
+                    Some(prev) => prev,
+                    None => crate::config::random_free_addr(&used)?,
+                };
+            }
+        }
         Ok((cfg, s))
     }
 
@@ -2078,7 +2309,7 @@ impl<T: Transport> Daemon<T> {
             "this node already has an interface {}",
             l.id
         );
-        let (cfg, settings) = self.with_radio(&l, media, false)?;
+        let (cfg, settings) = self.with_radio(&l, media, None)?;
         let core = self.numbers.take();
         self.net.add_radio(&l, &settings, core, &cfg)?;
         log!("interface {}: added at core link {core}", l.id);
@@ -2200,7 +2431,7 @@ impl<T: Transport> Daemon<T> {
         );
         // Every interface resolved, for the address check across them;
         // only this one's settings change.
-        let (cfg, s) = self.with_radio(l, media, true)?;
+        let (cfg, s) = self.with_radio(l, media, Some(core))?;
         let link_idx = &self.link_idx;
         let changes = self
             .net
@@ -2222,6 +2453,12 @@ impl<T: Transport> Daemon<T> {
                 self.choose_gateways()
             }
             LinkChange::Down(link) => {
+                #[cfg(feature = "blobs")]
+                if let Some(l) = self.links.get(link)
+                    && l.is_stream()
+                {
+                    self.blobs.evict_peer(NodeId(l.peer()));
+                }
                 self.on_link_down(link, false, false)?;
                 self.choose_gateways()
             }
@@ -2293,7 +2530,13 @@ impl<T: Transport> Daemon<T> {
                 boot,
             } => self.on_hello_wanted(core, generation, boot),
             LinkChange::Opened { core, fresh: false } => {
-                self.net.start_radio(core, None)?;
+                let link_idx = &self.link_idx;
+                let changes = self
+                    .net
+                    .start_radio(core, None, &|id| link_idx.get(id).copied())?;
+                for c in changes {
+                    self.on_change(c)?;
+                }
                 self.bump_status();
                 Ok(())
             }
@@ -2302,7 +2545,27 @@ impl<T: Transport> Daemon<T> {
                 // any epoch its last task took (`LinkChange::Epoch`).
                 let iface = self.lora[&core].id.clone();
                 let boot = self.engine.sync(move |s| next_boot(s, &iface))?;
-                self.net.start_radio(core, Some(boot))?;
+                // Draw a fresh uniformly random ephemeral address when none is
+                // explicitly configured, avoiding other local interfaces on the
+                // same medium (spec/link.md, Conventions).
+                let ephemeral_addr = match self.cfg.interface(&self.lora[&core].id) {
+                    Some(crate::config::Interface::Lora(l)) if l.addr.is_none() => {
+                        let used = self.used_addrs_on_medium(&l.medium, Some(core));
+                        let addr = crate::config::random_free_addr(&used)?;
+                        self.lora.get_mut(&core).expect("a radio").settings.addr = addr;
+                        Some(addr)
+                    }
+                    _ => None,
+                };
+                let link_idx = &self.link_idx;
+                let changes = self
+                    .net
+                    .start_radio(core, Some((boot, ephemeral_addr)), &|id| {
+                        link_idx.get(id).copied()
+                    })?;
+                for c in changes {
+                    self.on_change(c)?;
+                }
                 self.bump_status();
                 Ok(())
             }

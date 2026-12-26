@@ -76,7 +76,7 @@ fn write_fixture() {
     for x in ["mbox", "bob", "carol", "dave"] {
         n.init(x, false);
     }
-    n.configure("mbox", "mailbox 67108864\n");
+    n.configure("mbox", "mailbox 8388608\n");
     for x in ["alice", "mbox", "bob", "carol", "dave"] {
         n.start(x);
     }
@@ -93,14 +93,13 @@ fn write_fixture() {
             &n.id("mbox"),
         ])
         .line();
-    n.approve_mailbox_group("mbox", &tag, "alice");
 
     for (who, members) in [
         ("bob", &["alice", "bob"][..]),
         ("carol", &["alice", "bob", "carol"][..]),
     ] {
         let t = n.cli(&["invite", &n.dir("alice"), "--chat", &tag]).line();
-        n.sync_until("alice", "mbox serving the approved group", |n| {
+        n.sync_until("alice", "mbox serving the group", |n| {
             rows(n, "mbox", "mailbox_groups") == 1
         });
         n.join(&n.dir(who), &t).line();

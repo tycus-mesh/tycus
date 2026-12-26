@@ -74,7 +74,7 @@ pub const TCP_IP_OVERHEAD: usize = 40;
 pub const TCP_MSS: usize = 1460;
 
 /// Wire format version, in the high nibble of every frame's first byte.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
@@ -182,16 +182,35 @@ pub const PROBE_LEN: usize = 1 + 2 + 2 + 2 + 2;
 pub const MAX_PENDING_PONGS: usize = 16;
 
 /// Replace the unsent Pong to this address in place, or allow a new queue slot
-/// within the interface limit. All inputs are locally encoded, sealed frames.
+/// within the interface limit. All inputs are locally encoded plaintext frames.
 pub fn coalesce_pong<'a>(
     queue: impl Iterator<Item = &'a mut Vec<u8>>,
     pong: Vec<u8>,
 ) -> Option<Vec<u8>> {
     // The first five bytes are the type and the two addresses. Replacing the
-    // entire sealed unit also updates the authenticated epoch and nonce.
+    // entire unit also updates the epoch and nonce.
     let mut pending = 0;
     for unit in queue.filter(|u| u.first() == Some(&PONG_BYTE)) {
         if unit.starts_with(&pong[..5]) {
+            *unit = pong;
+            return None;
+        }
+        pending += 1;
+    }
+    (pending < MAX_PENDING_PONGS).then_some(pong)
+}
+
+/// Replace the unsent Pong to `to` in place, or allow a new queue slot within
+/// [`MAX_PENDING_PONGS`]. For encrypted wire units whose destination address
+/// is tracked alongside the sealed bytes.
+pub fn coalesce_pong_by_dest<'a>(
+    queue: impl Iterator<Item = (Addr, &'a mut Vec<u8>)>,
+    to: Addr,
+    pong: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let mut pending = 0;
+    for (dest, unit) in queue {
+        if dest == to {
             *unit = pong;
             return None;
         }

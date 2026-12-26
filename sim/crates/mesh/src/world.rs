@@ -383,6 +383,10 @@ struct Out {
     limited_feedback: bool,
     /// A frame of this node's LinkHello (accounting only).
     hello: bool,
+    /// A Reply frame (accounting only).
+    reply: bool,
+    /// If a queued Pong, its destination address (for in-place coalescing).
+    pong_to: Option<Addr>,
     /// An announce from this origin, unsent unless before this time: a
     /// newer one from the same origin replaces it while it waits
     /// (spec/net.md, Routing, Carriage).
@@ -1712,6 +1716,8 @@ impl World {
                                     feedback: false,
                                     limited_feedback: false,
                                     hello: false,
+                                    reply: false,
+                                    pong_to: None,
                                     announce: None,
                                 },
                                 false,
@@ -1902,6 +1908,8 @@ impl World {
                     feedback: false,
                     limited_feedback: false,
                     hello: false,
+                    reply: false,
+                    pong_to: None,
                     announce: None,
                 },
                 false,
@@ -2280,7 +2288,7 @@ impl World {
                 boot,
                 nonce: p.nonce,
             };
-            let bytes = link::auth::seal(&LinkKey(p.pair), tag, frame.encode());
+            let bytes = link::auth::seal_with(&LINK_KEY, &LinkKey(p.pair), tag, frame.encode());
             self.metrics.probes += 1;
             self.enqueue_sealed(
                 iface,
@@ -2292,6 +2300,8 @@ impl World {
                     feedback: false,
                     limited_feedback: false,
                     hello: false,
+                    reply: false,
+                    pong_to: None,
                     announce: None,
                 },
                 false,
@@ -2300,15 +2310,14 @@ impl World {
         Ok(())
     }
 
-    fn on_probe(&mut self, iface: usize, unit: &[u8]) -> Result<()> {
-        let tag = self.tag_len(iface);
-        let header = unit.len().checked_sub(tag.bytes()).map(|n| &unit[..n]);
-        let Some(Ok(Frame::Probe {
+    fn on_probe(&mut self, iface: usize, frame_bytes: &[u8], tag: &[u8]) -> Result<()> {
+        let tag_len = self.tag_len(iface);
+        let Ok(Frame::Probe {
             src,
             to,
             boot,
             nonce,
-        })) = header.map(Frame::decode)
+        }) = Frame::decode(frame_bytes)
         else {
             self.metrics.core.malformed += 1;
             return Ok(());
@@ -2323,7 +2332,7 @@ impl World {
         if boot != n.boot {
             return Ok(());
         }
-        if link::auth::open(&LinkKey(n.pair), tag, unit).is_none() {
+        if !link::auth::verify_tag(&LinkKey(n.pair), tag_len, frame_bytes, tag) {
             self.metrics.reply_bad_tag += 1;
             return Ok(());
         }
@@ -2342,12 +2351,13 @@ impl World {
             boot,
             nonce,
         };
-        let bytes = link::auth::seal(&LinkKey(n.pair), tag, pong.encode());
-        let Some(bytes) = link::coalesce_pong(
+        let bytes = link::auth::seal_with(&LINK_KEY, &LinkKey(n.pair), tag_len, pong.encode());
+        let Some(bytes) = link::coalesce_pong_by_dest(
             self.ifaces[iface]
                 .queue
                 .iter_mut()
-                .map(|out| &mut out.bytes),
+                .filter_map(|out| out.pong_to.map(|dest| (dest, &mut out.bytes))),
+            src,
             bytes,
         ) else {
             return Ok(());
@@ -2363,6 +2373,8 @@ impl World {
                 feedback: false,
                 limited_feedback: false,
                 hello: false,
+                reply: false,
+                pong_to: Some(src),
                 announce: None,
             },
             false,
@@ -2370,15 +2382,14 @@ impl World {
         Ok(())
     }
 
-    fn on_pong(&mut self, iface: usize, unit: &[u8]) -> Result<()> {
-        let tag = self.tag_len(iface);
-        let header = unit.len().checked_sub(tag.bytes()).map(|n| &unit[..n]);
-        let Some(Ok(Frame::Pong {
+    fn on_pong(&mut self, iface: usize, frame_bytes: &[u8], tag: &[u8]) -> Result<()> {
+        let tag_len = self.tag_len(iface);
+        let Ok(Frame::Pong {
             src,
             to,
             boot,
             nonce,
-        })) = header.map(Frame::decode)
+        }) = Frame::decode(frame_bytes)
         else {
             self.metrics.core.malformed += 1;
             return Ok(());
@@ -2390,7 +2401,7 @@ impl World {
             self.metrics.rx_unbound += 1;
             return Ok(());
         };
-        if link::auth::open(&LinkKey(n.pair), tag, unit).is_none() {
+        if !link::auth::verify_tag(&LinkKey(n.pair), tag_len, frame_bytes, tag) {
             self.metrics.reply_bad_tag += 1;
             return Ok(());
         }
@@ -2512,7 +2523,12 @@ impl World {
             reply,
         };
         let key = modelled_pair_key(self.nodes[self.ifaces[iface].node].id, peer);
-        let bytes = link::auth::seal(&digest.reply_key(&key), self.tag_len(iface), frame.encode());
+        let bytes = link::auth::seal_with(
+            &LINK_KEY,
+            &digest.reply_key(&key),
+            self.tag_len(iface),
+            frame.encode(),
+        );
         let xfer = (to, boot, seq, total);
         if self.ifaces[iface].answered.get(&xfer) == Some(&None) {
             self.metrics.replies += 1;
@@ -2524,6 +2540,8 @@ impl World {
                 feedback: false,
                 limited_feedback: false,
                 hello: false,
+                reply: true,
+                pong_to: None,
                 announce: None,
             };
             self.enqueue_sealed(iface, out, false);
@@ -2532,19 +2550,19 @@ impl World {
         }
     }
 
-    /// A unit whose first byte says Reply: its tag uses the message-specific key, so
-    /// the transfer it names says which (spec/link.md, Replies, "Taking
-    /// one"). The first that passes is the attempt's outcome.
-    fn on_reply(&mut self, iface: usize, unit: &[u8]) -> Result<()> {
-        let tag = self.tag_len(iface);
-        let header = unit.len().checked_sub(tag.bytes()).map(|n| &unit[..n]);
-        let Some(Ok(Frame::Reply {
+    /// A decrypted candidate frame whose first byte says Reply: its tag uses
+    /// the message-specific key, so the transfer it names says which
+    /// (spec/link.md, Replies, "Taking one"). The first that passes is the
+    /// attempt's outcome.
+    fn on_reply(&mut self, iface: usize, frame_bytes: &[u8], tag: &[u8]) -> Result<()> {
+        let tag_len = self.tag_len(iface);
+        let Ok(Frame::Reply {
             src,
             to,
             boot,
             seq,
             reply,
-        })) = header.map(Frame::decode)
+        }) = Frame::decode(frame_bytes)
         else {
             self.metrics.core.malformed += 1;
             return Ok(());
@@ -2558,7 +2576,7 @@ impl World {
         };
         let me = self.nodes[self.ifaces[iface].node].id;
         let reply_key = w.digest.reply_key(&modelled_pair_key(me, w.peer));
-        if link::auth::open(&reply_key, tag, unit).is_none() {
+        if !link::auth::verify_tag(&reply_key, tag_len, frame_bytes, tag) {
             self.metrics.reply_bad_tag += 1;
             return Ok(());
         }
@@ -2937,7 +2955,7 @@ impl World {
         } else if out.announce.is_some() {
             m.radio_announce_us += dur;
             m.per_node_announce_us[node] += dur;
-        } else if out.bytes.first() == Some(&REPLY_BYTE) {
+        } else if out.reply {
             m.radio_reply_us += dur;
         }
         m.per_node_air_us[node][out.class as usize] += dur;
@@ -3104,7 +3122,6 @@ impl World {
                         // slot (spec/net.md, Routing, Carriage).
                         match self.unseal(iface, &r) {
                             Some(body) => {
-                                let body = body.to_vec();
                                 self.deliver_net(iface, from, &body)?;
                             }
                             None => self.metrics.core.malformed += 1,
@@ -3126,7 +3143,6 @@ impl World {
                     }
                     let outcome = match self.unseal(iface, &r) {
                         Some(body) => {
-                            let body = body.to_vec();
                             self.cache_capability(iface, &body);
                             self.deliver_net(iface, from, &body)?
                         }
@@ -3243,8 +3259,8 @@ impl World {
         link::auth::seal(&LINK_KEY, self.tag_len(iface), b)
     }
 
-    /// Check and strip the link authentication tag.
-    fn unseal<'a>(&self, iface: usize, b: &'a [u8]) -> Option<&'a [u8]> {
+    /// Check and strip the link authentication tag (decrypting v2 SIV).
+    fn unseal(&self, iface: usize, b: &[u8]) -> Option<Vec<u8>> {
         link::auth::open(&LINK_KEY, self.tag_len(iface), b)
     }
 
@@ -3449,6 +3465,8 @@ impl World {
                 feedback: false,
                 limited_feedback: false,
                 hello: false,
+                reply: false,
+                pong_to: None,
                 announce: Some((origin, Time::MAX)),
             };
             self.enqueue_frame(iface, out, false);
@@ -3485,6 +3503,8 @@ impl World {
                             feedback: false,
                             limited_feedback: false,
                             hello,
+                            reply: false,
+                            pong_to: None,
                             announce,
                         },
                         false,
@@ -3594,17 +3614,22 @@ impl World {
     }
 
     fn on_datagram(&mut self, iface: usize, bytes: &[u8]) -> Result<()> {
-        match bytes.first().copied() {
-            Some(REPLY_BYTE) => return self.on_reply(iface, bytes),
-            Some(PROBE_BYTE) => return self.on_probe(iface, bytes),
-            Some(PONG_BYTE) => return self.on_pong(iface, bytes),
-            _ => {}
-        }
-        let Some(bytes) = self.unseal(iface, bytes) else {
+        let tag_len = self.tag_len(iface);
+        let Some((plain, tag)) = link::auth::decrypt_unverified(&LINK_KEY, tag_len, bytes) else {
             self.metrics.core.malformed += 1;
             return Ok(());
         };
-        let Ok(frame) = Frame::decode(bytes) else {
+        match plain.first().copied() {
+            Some(REPLY_BYTE) => return self.on_reply(iface, &plain, tag),
+            Some(PROBE_BYTE) => return self.on_probe(iface, &plain, tag),
+            Some(PONG_BYTE) => return self.on_pong(iface, &plain, tag),
+            _ => {}
+        }
+        if !link::auth::verify_tag(&LINK_KEY, tag_len, &plain, tag) {
+            self.metrics.core.malformed += 1;
+            return Ok(());
+        }
+        let Ok(frame) = Frame::decode(&plain) else {
             self.metrics.core.malformed += 1;
             return Ok(());
         };
@@ -3875,6 +3900,8 @@ impl World {
             feedback: true,
             limited_feedback: limited,
             hello: false,
+            reply: sealed,
+            pong_to: None,
             announce: None,
         };
         if sealed {

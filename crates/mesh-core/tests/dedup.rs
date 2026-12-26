@@ -750,6 +750,7 @@ fn an_announce_changes_no_row_and_bad_payloads_are_refused() {
             seq: 1,
             addr: None,
             services: Vec::new(),
+            gateway_cred: None,
             metric: 0,
         }
         .encode()
@@ -1193,6 +1194,7 @@ fn withdraw_checks_source_and_deduplicates_replay() {
             seq: 1,
             addr: None,
             services: Vec::new(),
+            gateway_cred: None,
             metric: 1,
         }
         .encode()

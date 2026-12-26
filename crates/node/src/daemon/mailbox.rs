@@ -1,7 +1,8 @@
 //! The mailbox, on a node that serves as one (spec/mailbox.md, switched on
-//! by the `mailbox` config line): it subscribes to approved groups whose
-//! admins send it `Join`, logs their messages with a `Stored` ack to each source,
-//! serves `Pull` with a `Batch`, and keeps its logs to their retention.
+//! by the `mailbox` config line): it subscribes to groups whose admins send
+//! it `Join` (within its configured capacity), logs their messages with a
+//! `Stored` ack to each source, serves `Pull` with a `Batch`, and keeps its
+//! logs to their retention.
 //!
 //! - **Logging** happens in the step that takes the message
 //!   ([`in_step`]): the log row is written with the step, and the `Stored`
@@ -12,14 +13,15 @@
 //!   entries) is read on the store thread ([`super::step::Engine::read`])
 //!   and comes back to the loop as [`Answer`], which a step of its own
 //!   carries out. The log is never held in memory.
-//! - **Leaving:** a revocation voiding the mailbox's own subscribe
-//!   capability drops the group in the step that applies it: the
-//!   subscription goes, and its log with it (`mailbox_groups` and
-//!   `mailbox_log` go with `subs`).
+//! - **Leaving:** a group revocation voiding the mailbox's own subscribe
+//!   capability, or a network revocation evicting the group's admin, drops the
+//!   group in the step that applies it: the subscription goes, and its log
+//!   (and any blobs) go with it (`mailbox_groups` and `mailbox_log` go with
+//!   `subs`).
 //! - **Retention:** the per-group cap is applied as each entry is written
 //!   (`Step::mailbox_store`), the age at every sweep (`Daemon::on_tick`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail};
 use mesh_core::msg::{CAP_LEN, Capability, Crypto as _, Right};
@@ -40,6 +42,7 @@ pub(super) const BATCH: u8 = 0x12;
 pub(crate) const STORED: u8 = 0x13;
 pub(crate) const REFUSED: u8 = 0x14;
 pub(crate) const JOIN_REFUSED: u8 = 0x15;
+pub(crate) const JOIN_ACK: u8 = 0x16;
 /// `Stored`'s length: type, tag (16), source (16), message id (8).
 pub(crate) const STORED_LEN: usize = 41;
 
@@ -48,6 +51,9 @@ pub(crate) const REFUSED_LEN: usize = 18;
 
 /// `JoinRefused`'s length: type, tag (16), cap_version (4), reason (1).
 pub(crate) const JOIN_REFUSED_LEN: usize = 22;
+
+/// `JoinAck`'s length: type, tag (16), cap_version (4).
+pub(crate) const JOIN_ACK_LEN: usize = 21;
 
 /// `Refused` reasons.
 const NOT_AUTHORIZED: u8 = 1;
@@ -106,7 +112,7 @@ pub(super) enum Request {
 }
 
 /// Maximum concurrent mailbox `Sink::read` jobs queued on the store thread.
-const MAX_INFLIGHT_MAILBOX_READS: usize = 16;
+const MAX_INFLIGHT_MAILBOX_READS: usize = 128;
 
 /// Whether a `Batch` with *more* set moved the round on: it has entries,
 /// and its last isn't the cursor its `Pull` had to move past
@@ -132,6 +138,74 @@ pub(super) struct Round {
     /// The cursor the outstanding `Pull` was sent after, which its `Batch`
     /// must move past; `None` for a first pull and for a look back.
     last_cursor: Option<(NodeId, MsgId)>,
+}
+
+/// Bounded backoff intervals (seconds) for retrying a failed or refused
+/// mailbox pull round while the group remains pending catch-up
+/// (spec/mailbox.md §6).
+const PULL_RETRY_BACKOFFS_S: &[u64] = &[5, 15, 60];
+
+/// Per-group bounded retry state for a mailbox pull round that finished
+/// without catching up (spec/mailbox.md §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PullRetry {
+    /// When the next retry fires (node monotonic clock), or `None` while a
+    /// retry round is currently in flight.
+    at: Option<mesh_core::Time>,
+    /// How many retries have been scheduled in the current failure streak
+    /// (`1..=PULL_RETRY_BACKOFFS_S.len()`).
+    attempts: u8,
+}
+
+/// Tracks bounded retries across groups whose mailbox pull rounds ended
+/// without catching up (`pull_pending` still set).
+#[derive(Default)]
+pub(super) struct PullRetries {
+    entries: BTreeMap<GroupTag, PullRetry>,
+}
+
+impl PullRetries {
+    /// Schedule the next retry for `tag` after a failed round, returning
+    /// `(attempt, delay_s)` or `None` once the backoff cap is reached
+    /// (removing `tag`).
+    pub(super) fn schedule(&mut self, tag: GroupTag, now: mesh_core::Time) -> Option<(u8, u64)> {
+        let attempts = self.entries.get(&tag).map_or(0, |r| r.attempts);
+        let Some(&delay_s) = PULL_RETRY_BACKOFFS_S.get(usize::from(attempts)) else {
+            self.entries.remove(&tag);
+            return None;
+        };
+        let next = attempts + 1;
+        self.entries.insert(
+            tag,
+            PullRetry {
+                at: Some(now.saturating_add(delay_s * SEC)),
+                attempts: next,
+            },
+        );
+        Some((next, delay_s))
+    }
+
+    /// Collect groups whose scheduled retry is due by `now`, clearing their
+    /// `at` timestamp while preserving their attempt count so a repeat failure
+    /// advances along the backoff schedule.
+    pub(super) fn take_due(&mut self, now: mesh_core::Time) -> Vec<GroupTag> {
+        let mut due = Vec::new();
+        for (&tag, retry) in &mut self.entries {
+            if retry.at.is_some_and(|at| at <= now) {
+                retry.at = None;
+                due.push(tag);
+            }
+        }
+        due
+    }
+
+    pub(super) fn clear(&mut self, tag: GroupTag) {
+        self.entries.remove(&tag);
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<mesh_core::Time> {
+        self.entries.values().filter_map(|r| r.at).min()
+    }
 }
 
 /// A pull a `Batch` answered: the group, the mailbox, and the `Batch`'s
@@ -314,6 +388,10 @@ fn join_refused(tag: GroupTag, cap_version: u32, reason: u8) -> Vec<u8> {
     .concat()
 }
 
+fn join_ack(tag: GroupTag, cap_version: u32) -> Vec<u8> {
+    [&[JOIN_ACK][..], &tag.0, &cap_version.to_be_bytes()].concat()
+}
+
 fn batch(tag: GroupTag, entries: &[MailboxEntry], more: bool) -> Result<Vec<u8>> {
     let count = u16::try_from(entries.len())?;
     let mut p = [
@@ -353,11 +431,45 @@ fn is_admin_commit(cap: Option<&Capability>, src: NodeId, payload: &[u8]) -> boo
         && payload.first() == Some(&MLS_COMMIT)
 }
 
+/// Admin node id of served group `tag`, derived from its stored subscribe
+/// capability.
+fn group_admin(n: &NetNode, tag: GroupTag) -> Option<NodeId> {
+    n.subs
+        .get(&tag)
+        .and_then(|s| s.cap.as_ref())
+        .map(|c| Ed25519.node_id_of(&c.admin_pub))
+}
+
+/// Drop every served group whose admin has been revoked from the network
+/// (spec/mailbox.md §3). Runs in the same step that applies a network
+/// revocation (received over the mesh or issued locally on the origination
+/// node) and on startup to reconcile persisted state.
+pub(super) fn drop_revoked_admins(n: &mut NetNode, env: &mut RealEnv<'_>) -> Result<()> {
+    let Some(mb) = env.mailbox else {
+        return Ok(());
+    };
+    if n.net_revoked.is_empty() {
+        return Ok(());
+    }
+    for &tag in &mb.served {
+        if env.fx.mailbox.served.contains(&(tag, false)) {
+            continue;
+        }
+        if group_admin(n, tag).is_some_and(|admin| n.net_revoked.contains_key(&admin)) {
+            log!("mailbox: admin of {tag:?} is revoked from the network, dropping it and its log");
+            n.unsubscribe(env, tag)?;
+            env.fx.mailbox.served.push((tag, false));
+        }
+    }
+    Ok(())
+}
+
 /// The mailbox's share of a step that took a message from a neighbor,
 /// after the core ran it: drop each served group whose subscription a
-/// revocation voided, then log what was delivered for served groups and
-/// queue a `Stored` to each source. One whose `Stored` can't go now keeps
-/// its entry, and the ack is counted as unsent: the sender retries.
+/// revocation voided or whose admin was revoked from the network, then log
+/// what was delivered for served groups and queue a `Stored` to each source.
+/// One whose `Stored` can't go now keeps its entry, and the ack is counted
+/// as unsent: the sender retries.
 /// (Known edge: a log at its cap holding nothing but commits evicts the
 /// new entry in the same write, after its `Stored` was queued.)
 pub(super) fn in_step(n: &mut NetNode, env: &mut RealEnv<'_>) -> Result<()> {
@@ -378,6 +490,9 @@ pub(super) fn in_step(n: &mut NetNode, env: &mut RealEnv<'_>) -> Result<()> {
             }
         }
     }
+    if !env.fx.net_revoked.is_empty() {
+        drop_revoked_admins(n, env)?;
+    }
     let now_s = (env.now() / SEC) as i64;
     let cap = GROUP_BYTES;
     for (tag, src, id, payload) in std::mem::take(&mut env.fx.mailbox.log) {
@@ -386,6 +501,8 @@ pub(super) fn in_step(n: &mut NetNode, env: &mut RealEnv<'_>) -> Result<()> {
         }
         let commit = is_admin_commit(n.subs.get(&tag).and_then(|s| s.cap.as_ref()), src, &payload);
         env.fx.mailbox.bytes += 64 + payload.len() as u64;
+        #[cfg(feature = "push")]
+        env.fx.push_group_logged.push((tag, src));
         env.fx.writes.push(Box::new(move |t| {
             t.mailbox_store(&tag, &src, &id, &payload, commit, now_s, cap)
         }));
@@ -565,6 +682,7 @@ impl<T: Transport> Daemon<T> {
             .map(|(t, _)| *t)
             .collect();
         for tag in tags {
+            self.pull_retries.clear(tag);
             if let Some(r) = self.pulls.get_mut(&tag) {
                 r.retrigger = true;
             } else {
@@ -588,6 +706,7 @@ impl<T: Transport> Daemon<T> {
             .map(|(t, _)| *t)
             .collect();
         for tag in tags {
+            self.pull_retries.clear(tag);
             if let Some(r) = self.pulls.get_mut(&tag) {
                 r.retrigger = true;
             } else {
@@ -608,6 +727,7 @@ impl<T: Transport> Daemon<T> {
             .is_some_and(|s| !s.mailboxes.is_empty())
         {
             self.engine.pull_pending.insert(tag);
+            self.pull_retries.clear(tag);
             if let Some(r) = self.pulls.get_mut(&tag) {
                 r.retrigger = true;
             } else {
@@ -641,9 +761,11 @@ impl<T: Transport> Daemon<T> {
         ) {
             ListChangeAction::Clear => {
                 self.pulls.remove(&tag);
+                self.pull_retries.clear(tag);
                 self.engine.pull_pending.remove(&tag);
             }
             ListChangeAction::KeepRound { retrigger } => {
+                self.pull_retries.clear(tag);
                 if let Some(r) = self.pulls.get_mut(&tag) {
                     r.at = 0;
                     if retrigger {
@@ -683,13 +805,18 @@ impl<T: Transport> Daemon<T> {
         self.pull_at(tag, at, retrigger)
     }
 
-    /// When the first round under way runs out of time
-    /// ([`Daemon::pull_deadlines`]).
+    /// When the first round under way runs out of time or the next failed-round
+    /// retry is due ([`Daemon::pull_deadlines`]).
     pub(super) fn next_pull_deadline(&self) -> Option<mesh_core::Time> {
-        self.pulls.values().map(|r| r.deadline).min()
+        self.pulls
+            .values()
+            .map(|r| r.deadline)
+            .chain(self.pull_retries.next_deadline())
+            .min()
     }
 
-    /// Rounds whose mailbox didn't answer in time move on.
+    /// Rounds whose mailbox didn't answer in time move on, and due bounded
+    /// retries for failed pull rounds fire.
     pub(super) fn pull_deadlines(&mut self) -> Result<()> {
         let now = super::now_us();
         let late: Vec<GroupTag> = self
@@ -701,14 +828,28 @@ impl<T: Transport> Daemon<T> {
         for tag in late {
             self.next_mailbox(tag, "mailbox_pull_unanswered")?;
         }
+        for tag in self.pull_retries.take_due(now) {
+            if !self.pulls.contains_key(&tag)
+                && self.engine.pull_pending.contains(&tag)
+                && self
+                    .engine
+                    .subs
+                    .get(&tag)
+                    .is_some_and(|s| !s.mailboxes.is_empty())
+            {
+                self.pull_at(tag, 0, false)?;
+            } else if !self.pulls.contains_key(&tag) {
+                self.pull_retries.clear(tag);
+            }
+        }
         Ok(())
     }
 
     /// Pull `tag` from the mailbox at `at` in its list, after the cursor,
     /// or, if that `Pull` can't go now, from the next; past the last, if
     /// `retrigger` is set, start one fresh pass from index 0, else end the
-    /// round. *Look back* is set for a mailbox other than the one that last
-    /// answered.
+    /// round and schedule a bounded retry while `pull_pending` remains set.
+    /// *Look back* is set for a mailbox other than the one that last answered.
     fn pull_at(&mut self, tag: GroupTag, mut at: usize, mut retrigger: bool) -> Result<()> {
         self.pulls.remove(&tag);
         let core = &self.cfg.core;
@@ -716,6 +857,7 @@ impl<T: Transport> Daemon<T> {
             (core.unicast_ttl_s.unwrap_or(core.msg_ttl_s) + core.expiry_slack_s) as u64 * SEC;
         loop {
             let Some(s) = self.engine.subs.get(&tag) else {
+                self.pull_retries.clear(tag);
                 return Ok(());
             };
             let Some(&mb) = s.mailboxes.get(at) else {
@@ -723,6 +865,15 @@ impl<T: Transport> Daemon<T> {
                     at = 0;
                     retrigger = false;
                     continue;
+                }
+                if !s.mailboxes.is_empty() && self.engine.pull_pending.contains(&tag) {
+                    if let Some((attempt, delay_s)) =
+                        self.pull_retries.schedule(tag, super::now_us())
+                    {
+                        log!("mailbox: scheduling pull retry {attempt} for {tag:?} in {delay_s}s");
+                    }
+                } else {
+                    self.pull_retries.clear(tag);
                 }
                 return Ok(());
             };
@@ -733,6 +884,7 @@ impl<T: Transport> Daemon<T> {
                 self.cfg.max_inbox_rows,
             ) {
                 self.mailbox_dropped("mailbox_pull_inbox_full");
+                self.pull_retries.clear(tag);
                 return Ok(());
             }
             let Some(cap) = self
@@ -743,6 +895,7 @@ impl<T: Transport> Daemon<T> {
                 .get(&tag)
                 .and_then(|s| s.cap.clone())
             else {
+                self.pull_retries.clear(tag);
                 return Ok(());
             };
             let cursor = s.cursor;
@@ -818,6 +971,7 @@ impl<T: Transport> Daemon<T> {
                 // No progress. Preserve both the cursor and its mailbox so
                 // a retry after switching mailboxes still requests look-back.
                 self.pulls.remove(&tag);
+                self.pull_retries.clear(tag);
                 return Ok(());
             }
         }
@@ -832,12 +986,14 @@ impl<T: Transport> Daemon<T> {
             }
             self.engine.pull_pending.remove(&tag);
             self.pulls.remove(&tag);
+            self.pull_retries.clear(tag);
             return Ok(());
         }
         // A round whose step was refused or hit the inbox bound ends: the
         // next resumes from the cursor.
         if !(committed && !full && more) {
             self.pulls.remove(&tag);
+            self.pull_retries.clear(tag);
             return Ok(());
         }
         if advanced(prev_cursor, last) {
@@ -854,9 +1010,9 @@ impl<T: Transport> Daemon<T> {
 
     /// A `Join` (spec/mailbox.md §3): the capability must be for `tag`,
     /// held by this node, for the subscribe right, signed by the group's
-    /// admin, which must be its source, and not revoked as far as this
-    /// node knows. A new group also needs operator approval and room
-    /// for its reservation.
+    /// admin, which must be its source, not revoked from the network, and
+    /// not revoked from the group as far as this node knows. A new group
+    /// also needs room for its reservation.
     fn on_join(
         &mut self,
         src: NodeId,
@@ -868,8 +1024,8 @@ impl<T: Transport> Daemon<T> {
             bail!("a mailbox Join with the mailbox off");
         };
         let already_served = mb.served.contains(&tag);
-        if !already_served && !self.cfg.mailbox_allow.contains(&tag) {
-            self.mailbox_dropped("mailbox_join_unapproved");
+        if self.engine.state.node.net_revoked.contains_key(&src) {
+            self.mailbox_dropped("mailbox_join_revoked");
             return Ok(());
         }
         let me = self.engine.state.node.id;
@@ -906,16 +1062,21 @@ impl<T: Transport> Daemon<T> {
                 return Ok(());
             }
         }
-        self.serve(tag, roots, cap)
+        let cap_version = cap.version;
+        if self.serve(tag, roots, cap)? {
+            self.mailbox_send(src, join_ack(tag, cap_version), "mailbox_join_ack_unsent")?;
+        }
+        Ok(())
     }
 
     /// Serve `tag`: subscribe toward `roots` with `cap`, and start
     /// storing. One group, one subscriber: a group an application on this
-    /// node subscribed to is not served (counted).
-    fn serve(&mut self, tag: GroupTag, roots: Vec<NodeId>, cap: Capability) -> Result<()> {
+    /// node subscribed to is not served (counted). Returns `true` when the
+    /// step committed.
+    fn serve(&mut self, tag: GroupTag, roots: Vec<NodeId>, cap: Capability) -> Result<bool> {
         if self.engine.subs.contains_key(&tag) {
             self.mailbox_dropped("mailbox_join_app_subscribed");
-            return Ok(());
+            return Ok(false);
         }
         self.mailbox_step("mailbox_join_refused", |n, env| {
             n.subscribe(env, tag, roots, Some(cap))?;
@@ -924,7 +1085,6 @@ impl<T: Transport> Daemon<T> {
             env.fx.mailbox.served.push((tag, true));
             Ok(())
         })
-        .map(|_| ())
     }
 
     /// A `Pull` (spec/mailbox.md §6): the capability must be for `tag`,
@@ -941,15 +1101,17 @@ impl<T: Transport> Daemon<T> {
         look_back: bool,
         cap: Capability,
     ) -> Result<()> {
-        let reason = if !cap.valid_with(&Ed25519, tag, src, Right::Subscribe) {
+        let node = &self.engine.state.node;
+        let reason = if node.net_revoked.contains_key(&src)
+            || !cap.valid_with(&Ed25519, tag, src, Right::Subscribe)
+        {
             Some(NOT_AUTHORIZED)
         } else if !self.serves(tag) {
             Some(NOT_SERVED)
-        } else if self
-            .engine
-            .state
-            .node
-            .is_revoked(tag, &cap, Right::Subscribe)
+        } else if node.is_revoked(tag, &cap, Right::Subscribe)
+            || node
+                .net_revoked
+                .contains_key(&Ed25519.node_id_of(&cap.admin_pub))
         {
             Some(NOT_AUTHORIZED)
         } else {
@@ -1063,7 +1225,7 @@ mod tests {
         assert_eq!(parse(&pull(1, &[])), None, "after flagged, absent");
         assert_eq!(parse(&pull(0, &after)), None, "after present, not flagged");
         assert_eq!(parse(&pull(4, &[])), None, "a reserved bit");
-        for t in [BATCH, STORED, REFUSED, 0x1f] {
+        for t in [BATCH, STORED, REFUSED, JOIN_REFUSED, JOIN_ACK, 0x1f] {
             assert_eq!(parse(&[t; 200]), None);
         }
     }
@@ -1203,6 +1365,11 @@ mod tests {
         assert_eq!(&jr[1..17], &[1; 16]);
         assert_eq!(&jr[17..21], &7u32.to_be_bytes());
         assert_eq!(jr[21], FULL);
+        let ja = join_ack(GroupTag([1; 16]), 7);
+        assert_eq!(ja.len(), JOIN_ACK_LEN);
+        assert_eq!(ja[0], JOIN_ACK);
+        assert_eq!(&ja[1..17], &[1; 16]);
+        assert_eq!(&ja[17..21], &7u32.to_be_bytes());
     }
 
     #[test]
@@ -1317,5 +1484,61 @@ mod tests {
         assert!(!is_admin_commit(Some(&cap), admin_id, &[0x04, 1, 2]));
         assert!(!is_admin_commit(Some(&cap), admin_id, &[]));
         assert!(!is_admin_commit(None, admin_id, &[MLS_COMMIT, 1, 2]));
+    }
+
+    #[test]
+    fn pull_retries_backs_off_to_cap_and_clears_cleanly() {
+        let mut retries = PullRetries::default();
+        let t1 = GroupTag([1; 16]);
+        let t2 = GroupTag([2; 16]);
+        let mut now = 100 * SEC;
+
+        assert_eq!(retries.next_deadline(), None);
+        assert!(retries.take_due(now).is_empty());
+
+        // Failure streak advances through 5s -> 15s -> 60s -> stop.
+        for (i, &want_s) in PULL_RETRY_BACKOFFS_S.iter().enumerate() {
+            let attempt = (i + 1) as u8;
+            assert_eq!(retries.schedule(t1, now), Some((attempt, want_s)));
+            let expected_at = now + want_s * SEC;
+            assert_eq!(retries.next_deadline(), Some(expected_at));
+            assert!(retries.take_due(expected_at - 1).is_empty());
+
+            // Firing clears `at` (no tight loop while retry is in flight)
+            // while preserving `attempts` so the next failure advances.
+            assert_eq!(retries.take_due(expected_at), vec![t1]);
+            assert_eq!(retries.next_deadline(), None);
+            assert!(retries.take_due(expected_at + 100 * SEC).is_empty());
+            now = expected_at;
+        }
+        // Cap reached: stops scheduling and drops the entry.
+        assert_eq!(retries.schedule(t1, now), None);
+        assert_eq!(retries.next_deadline(), None);
+        assert!(retries.entries.is_empty());
+
+        // `clear` (on Batch completion, Unsubscribe, or fresh external trigger)
+        // cancels any pending timer and resets attempts back to 0.
+        assert_eq!(
+            retries.schedule(t1, now),
+            Some((1, PULL_RETRY_BACKOFFS_S[0]))
+        );
+        assert_eq!(
+            retries.schedule(t2, now + SEC),
+            Some((1, PULL_RETRY_BACKOFFS_S[0]))
+        );
+        assert_eq!(
+            retries.next_deadline(),
+            Some(now + PULL_RETRY_BACKOFFS_S[0] * SEC)
+        );
+        retries.clear(t1);
+        assert_eq!(
+            retries.next_deadline(),
+            Some(now + SEC + PULL_RETRY_BACKOFFS_S[0] * SEC)
+        );
+        // After clear, t1 starts back at attempt 1 (5s), not attempt 2.
+        assert_eq!(
+            retries.schedule(t1, now + 2 * SEC),
+            Some((1, PULL_RETRY_BACKOFFS_S[0]))
+        );
     }
 }

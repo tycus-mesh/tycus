@@ -27,8 +27,9 @@
 //! node import <new-dir> <file> [--listen <addr>] [--enroll <addr>] [--interface <name>]
 //!                                         # restore into a path that does not exist, reading
 //!                                         # recovery code/passphrase from stdin
-//! node invite <dir> [--may-add] [--ttl <s>] [--chat <tag> | --offer-stdin]
-//!                                         # --may-add makes a network admin
+//! node invite <dir> [--may-add] [--gateway] [--ttl <s>] [--chat <tag> | --offer-stdin]
+//!                                         # --may-add makes a network admin;
+//!                                         # --gateway authorizes gateway announces
 //!                                         # (origination node only); --offer-stdin
 //!                                         # reads an external `chat2:…` offer from stdin
 //! node enroll resume <dir>                # re-enable delegated enrollment
@@ -65,6 +66,7 @@
 //! node chat sync <dir>                     # also sends again what got no ack in time
 //! node chat run <dir>                      # `sync` on each delivery or due retry, until killed
 //! node chat send <dir> <tag>              # reads UTF-8 text through EOF, including newlines
+//! node chat react <dir> <tag> <src> <id> <emoji|--remove> # react to a message
 //! node chat retry <dir> <tag> <id>         # send again a message not delivered
 //! node chat remove <dir> <tag> <node-id>
 //! node chat history <dir> <tag>           # "<src> <id> <state> <text>" per line, controls escaped
@@ -235,7 +237,7 @@ fn main() -> Result<()> {
         #[cfg(not(feature = "backup"))]
         ["import", ..] => bail!("this build has no backup feature (relay-only)"),
         ["invite", dir, rest @ ..] => {
-            use mesh_core::cred::MAY_ADD;
+            use mesh_core::cred::{MAY_ADD, MAY_GATEWAY};
             let ttl = opt(rest, "--ttl")
                 .map(str::parse)
                 .transpose()?
@@ -243,6 +245,9 @@ fn main() -> Result<()> {
             let mut flags = 0;
             if has(rest, "--may-add") {
                 flags |= MAY_ADD;
+            }
+            if has(rest, "--gateway") {
+                flags |= MAY_GATEWAY;
             }
             let chat_tag = opt(rest, "--chat");
             let offer_stdin = has(rest, "--offer-stdin");
@@ -775,6 +780,19 @@ fn chat_cmd(cmd: &str, dir: &str, rest: &[&str]) -> Result<()> {
         ("send", _) => {
             bail!("usage: node chat send <dir> <tag> (read message from stdin through EOF)")
         }
+        ("react", [t, src, id, emoji]) => {
+            let emoji = if *emoji == "--remove" { "" } else { *emoji };
+            chat(dir)?.react(
+                tag(t)?,
+                NodeId(node::config::unhex16(src)?),
+                msg_id(id)?,
+                emoji,
+                &mut client(dir, CHAT)?,
+            )?;
+        }
+        ("react", _) => {
+            bail!("usage: node chat react <dir> <tag> <src> <id> <emoji|--remove>")
+        }
         ("rename", [t, name]) => {
             let tag = tag(t)?;
             let mut ch = chat(dir)?;
@@ -953,7 +971,7 @@ fn chat_cmd(cmd: &str, dir: &str, rest: &[&str]) -> Result<()> {
             }
         }
         _ => bail!(
-            "usage: node chat create|rename|mailboxes|offer|accept|rejoin|rehome|migrate-accept|migrate-dismiss|migrate-resend|leave|delete|sync|run|send|name|retry|remove|history|status|dropped <dir> …"
+            "usage: node chat create|rename|mailboxes|offer|accept|rejoin|rehome|migrate-accept|migrate-dismiss|migrate-resend|leave|delete|sync|run|send|react|name|retry|remove|history|status|dropped <dir> …"
         ),
     }
     Ok(())

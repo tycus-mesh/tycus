@@ -39,13 +39,13 @@ const STATUS_OK: u8 = 0x00;
 const STATUS_ERR: u8 = 0x01;
 const MAX_ERR_DETAIL: usize = 64;
 /// Default cap on concurrent streaming blob transfers on one server.
-pub const MAX_CONCURRENT_TRANSFERS: usize = 16;
+pub const MAX_CONCURRENT_TRANSFERS: usize = 64;
 /// Default global cap on live `msg-blob/1` connections (spec/media.md §4).
-pub const MAX_ACTIVE_CONNECTIONS: usize = 64;
+pub const MAX_ACTIVE_CONNECTIONS: usize = 256;
 /// Default per-identity cap on live `msg-blob/1` connections (spec/media.md §4).
 pub const MAX_CONNECTIONS_PER_PEER: usize = 4;
 
-const MAX_TRANSFERS_PER_PEER: usize = 4;
+const MAX_TRANSFERS_PER_PEER: usize = 8;
 const MAX_TRANSFER_TIME: Duration = Duration::from_secs(15 * 60);
 
 /// Counts both directions across every connection belonging to the same node.
@@ -1891,6 +1891,7 @@ mod tests {
             &got,
             &key,
             tag,
+            meta.format,
             &blob_id,
             meta.plaintext_size,
             ciphertext_size,

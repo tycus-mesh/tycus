@@ -203,7 +203,8 @@ pub const ENROLLMENT_SCHEMA: u32 = 8;
 /// Format versions). The floor: no earlier version is upgradable.
 /// 7: `mailbox_groups.bytes` includes 128 bytes of fixed per-row overhead per
 /// logged entry (spec/mailbox.md §4, N23).
-pub const MEMBERSHIP_SCHEMA: u32 = 7;
+/// 8: `push_endpoints` and `push_tags` for home server wake-up push notifications.
+pub const MEMBERSHIP_SCHEMA: u32 = 8;
 
 /// Per-row metadata overhead charged alongside `length(payload)` against a
 /// served group's mailbox quota (matches inbox accounting; spec/mailbox.md §4).
@@ -222,11 +223,36 @@ fn migrate_membership_6_to_7(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-const MEMBERSHIP_STEPS: [migrate::Step; 1] = [migrate::Step {
-    from: 6,
-    to: 7,
-    run: migrate_membership_6_to_7,
-}];
+fn migrate_membership_7_to_8(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS push_endpoints (
+             node BLOB PRIMARY KEY,
+             url TEXT NOT NULL,
+             auth_token TEXT NOT NULL,
+             updated_at INTEGER NOT NULL
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS push_tags (
+             node BLOB NOT NULL REFERENCES push_endpoints (node) ON DELETE CASCADE,
+             tag BLOB NOT NULL,
+             PRIMARY KEY (node, tag)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS push_tags_tag ON push_tags (tag);",
+    )?;
+    Ok(())
+}
+
+const MEMBERSHIP_STEPS: [migrate::Step; 2] = [
+    migrate::Step {
+        from: 6,
+        to: 7,
+        run: migrate_membership_6_to_7,
+    },
+    migrate::Step {
+        from: 7,
+        to: 8,
+        run: migrate_membership_7_to_8,
+    },
+];
 
 /// The state tables' version track ([`SCHEMA`], in `kv`).
 pub const STATE: Track = Track {
@@ -259,7 +285,7 @@ pub const MEMBERSHIP_TRACK: Track = Track {
 pub const TRACKS: [&Track; 3] = [&STATE, &ENROLLMENT_TRACK, &MEMBERSHIP_TRACK];
 
 /// The membership tables: never dropped by a state reset.
-const MEMBERSHIP_TABLES: [&str; 8] = [
+const MEMBERSHIP_TABLES: [&str; 10] = [
     "membership",
     "subs",
     "sub_apps",
@@ -268,6 +294,8 @@ const MEMBERSHIP_TABLES: [&str; 8] = [
     "app_requests",
     "mailbox_groups",
     "mailbox_log",
+    "push_endpoints",
+    "push_tags",
 ];
 
 /// `kv` key: the message-id counter a state reset kept (big-endian i64),
@@ -388,6 +416,31 @@ pub struct MailboxEntry {
     pub src: NodeId,
     pub msg_id: MsgId,
     pub payload: Vec<u8>,
+}
+
+/// A device's registered wake-up push endpoint (`push_endpoints`).
+#[cfg(feature = "push")]
+#[derive(Clone, PartialEq, Eq)]
+pub struct PushEndpoint {
+    pub node: NodeId,
+    pub url: String,
+    pub auth_token: String,
+    pub updated_at: i64,
+}
+
+#[cfg(feature = "push")]
+impl std::fmt::Debug for PushEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushEndpoint")
+            .field("node", &self.node)
+            .field("url", &self.url)
+            .field(
+                "auth_token",
+                &format!("[REDACTED; {} bytes]", self.auth_token.len()),
+            )
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 pub struct Store {
@@ -855,6 +908,66 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// All registered push notification endpoints and their subscribed tags.
+    #[cfg(feature = "push")]
+    pub fn push_endpoints_all(&self) -> Result<Vec<(PushEndpoint, Vec<GroupTag>)>> {
+        let mut st = self.conn.prepare(
+            "SELECT node, url, auth_token, updated_at FROM push_endpoints ORDER BY node",
+        )?;
+        let endpoints: Vec<PushEndpoint> = st
+            .query_map([], |r| {
+                Ok(PushEndpoint {
+                    node: NodeId(blob16(r.get(0)?)?),
+                    url: r.get(1)?,
+                    auth_token: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut tag_st = self
+            .conn
+            .prepare("SELECT tag FROM push_tags WHERE node = ?1 ORDER BY tag")?;
+        let mut out = Vec::with_capacity(endpoints.len());
+        for ep in endpoints {
+            let tags: Vec<GroupTag> = tag_st
+                .query_map(params![&ep.node.0[..]], |r| {
+                    Ok(GroupTag(blob16(r.get(0)?)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            out.push((ep, tags));
+        }
+        Ok(out)
+    }
+
+    /// Look up one device's registered push endpoint and tags, if any.
+    #[cfg(feature = "push")]
+    pub fn push_endpoint(&self, node: &NodeId) -> Result<Option<(PushEndpoint, Vec<GroupTag>)>> {
+        let ep: Option<PushEndpoint> = self
+            .conn
+            .prepare_cached(
+                "SELECT node, url, auth_token, updated_at FROM push_endpoints WHERE node = ?1",
+            )?
+            .query_row(params![&node.0[..]], |r| {
+                Ok(PushEndpoint {
+                    node: NodeId(blob16(r.get(0)?)?),
+                    url: r.get(1)?,
+                    auth_token: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            })
+            .optional()?;
+        let Some(ep) = ep else {
+            return Ok(None);
+        };
+        let mut tag_st = self
+            .conn
+            .prepare_cached("SELECT tag FROM push_tags WHERE node = ?1 ORDER BY tag")?;
+        let tags: Vec<GroupTag> = tag_st
+            .query_map(params![&node.0[..]], |r| Ok(GroupTag(blob16(r.get(0)?)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Some((ep, tags)))
+    }
+
     /// Payload bytes in every served group's log.
     #[cfg(test)]
     pub fn mailbox_total(&self) -> Result<u64> {
@@ -1229,7 +1342,21 @@ const MEMBERSHIP: &str = "
     END;
     CREATE TRIGGER IF NOT EXISTS mailbox_log_out AFTER DELETE ON mailbox_log BEGIN
         UPDATE mailbox_groups SET bytes = bytes - length(OLD.payload) - 128 WHERE tag = OLD.tag;
-    END;";
+    END;
+    -- Registered wake-up push notification endpoints per enrolled device,
+    -- and the group tags each device wants offline alerts for.
+    CREATE TABLE IF NOT EXISTS push_endpoints (
+        node BLOB PRIMARY KEY,
+        url TEXT NOT NULL,
+        auth_token TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS push_tags (
+        node BLOB NOT NULL REFERENCES push_endpoints (node) ON DELETE CASCADE,
+        tag BLOB NOT NULL,
+        PRIMARY KEY (node, tag)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS push_tags_tag ON push_tags (tag);";
 
 /// Candidate roots as a `subs` row holds them: 16 bytes per node id.
 pub(crate) fn roots_bytes(roots: &[NodeId]) -> Vec<u8> {
@@ -1891,6 +2018,89 @@ impl<'a> Step<'a> {
     /// Remove every mailbox entry stored before `before` (node clock, s).
     pub fn mailbox_sweep(&self, before: i64) -> Result<usize> {
         Ok(self.exec("DELETE FROM mailbox_log WHERE at < ?1", params![before])?)
+    }
+
+    /// Atomically replace `node`'s registered push endpoint and subscribed group tags.
+    #[cfg(feature = "push")]
+    pub fn put_push_endpoint(
+        &self,
+        node: &NodeId,
+        url: &str,
+        auth_token: &str,
+        tags: &[GroupTag],
+        updated_at: i64,
+    ) -> Result<()> {
+        self.exec(
+            "INSERT INTO push_endpoints (node, url, auth_token, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(node) DO UPDATE SET
+                 url = excluded.url,
+                 auth_token = excluded.auth_token,
+                 updated_at = excluded.updated_at",
+            params![&node.0[..], url, auth_token, updated_at],
+        )?;
+        self.exec(
+            "DELETE FROM push_tags WHERE node = ?1",
+            params![&node.0[..]],
+        )?;
+        for tag in tags {
+            self.exec(
+                "INSERT OR IGNORE INTO push_tags (node, tag) VALUES (?1, ?2)",
+                params![&node.0[..], &tag.0[..]],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Delete `node`'s registered push endpoint and subscribed tags.
+    /// Returns whether an endpoint row was removed.
+    #[cfg(feature = "push")]
+    pub fn delete_push_endpoint(&self, node: &NodeId) -> Result<bool> {
+        self.exec(
+            "DELETE FROM push_tags WHERE node = ?1",
+            params![&node.0[..]],
+        )?;
+        let n = self.exec(
+            "DELETE FROM push_endpoints WHERE node = ?1",
+            params![&node.0[..]],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Delete `node`'s registered push endpoint only if its stored `(url, auth_token)`
+    /// still matches the dead subscription that returned `410 Gone`.
+    #[cfg(feature = "push")]
+    pub fn delete_push_endpoint_if_matches(
+        &self,
+        node: &NodeId,
+        url: &str,
+        auth_token: &str,
+    ) -> Result<bool> {
+        let n = self.exec(
+            "DELETE FROM push_endpoints WHERE node = ?1 AND url = ?2 AND auth_token = ?3",
+            params![&node.0[..], url, auth_token],
+        )?;
+        if n > 0 {
+            self.exec(
+                "DELETE FROM push_tags WHERE node = ?1",
+                params![&node.0[..]],
+            )?;
+        }
+        Ok(n > 0)
+    }
+
+    /// Delete push registrations for any node present in `net_revoked`
+    /// (startup reconciliation).
+    #[cfg(feature = "push")]
+    pub fn prune_revoked_push_endpoints(&self) -> Result<usize> {
+        self.exec(
+            "DELETE FROM push_tags WHERE node IN (SELECT subject FROM net_revoked)",
+            [],
+        )?;
+        Ok(self.exec(
+            "DELETE FROM push_endpoints WHERE node IN (SELECT subject FROM net_revoked)",
+            [],
+        )?)
     }
 
     /// Set this node's network ([`Store::network`]).
@@ -3264,5 +3474,95 @@ mod tests {
             2 * MAILBOX_ROW_OVERHEAD + 10,
             "rebuilt v7 delete trigger must subtract MAILBOX_ROW_OVERHEAD"
         );
+    }
+
+    #[cfg(feature = "push")]
+    #[test]
+    fn membership_v7_to_v8_migration_creates_push_tables_and_prunes_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("n.db");
+        {
+            let _s = Store::open(&path).unwrap();
+        }
+        // Simulate a v7 membership database without push_endpoints / push_tags.
+        sql(
+            &path,
+            "DROP TABLE push_tags;
+             DROP TABLE push_endpoints;
+             UPDATE membership SET v = X'37' WHERE k = 'schema';",
+        );
+
+        let mut s = Store::open(&path).unwrap();
+        let alice = NodeId([0xaa; 16]);
+        let bob = NodeId([0xbb; 16]);
+        let t1 = GroupTag([0x01; 16]);
+        let t2 = GroupTag([0x02; 16]);
+
+        s.step(|t| {
+            t.put_push_endpoint(
+                &alice,
+                "https://push.example.com/a",
+                "tok_aaaaaaaaaaaaaaaa",
+                &[t1, t2],
+                100,
+            )?;
+            t.put_push_endpoint(
+                &bob,
+                "https://push.example.com/b",
+                "tok_bbbbbbbbbbbbbbbb",
+                &[t1],
+                100,
+            )
+        })
+        .unwrap();
+
+        let (ep, tags) = s.push_endpoint(&alice).unwrap().unwrap();
+        assert_eq!(ep.url, "https://push.example.com/a");
+        assert_eq!(tags, vec![t1, t2]);
+
+        // Atomic replacement updates URL, token, and replaces tag set.
+        s.step(|t| {
+            t.put_push_endpoint(
+                &alice,
+                "https://push.example.com/a2",
+                "tok_aaaaaaaaaaaaaaaa2",
+                &[t2],
+                200,
+            )
+        })
+        .unwrap();
+        let (ep, tags) = s.push_endpoint(&alice).unwrap().unwrap();
+        assert_eq!(ep.url, "https://push.example.com/a2");
+        assert_eq!(ep.updated_at, 200);
+        assert_eq!(tags, vec![t2]);
+
+        // Stale 410 Gone with old URL/token must NOT delete the newer registration.
+        assert!(
+            !s.step(|t| t.delete_push_endpoint_if_matches(
+                &alice,
+                "https://push.example.com/a",
+                "tok_aaaaaaaaaaaaaaaa"
+            ))
+            .unwrap()
+        );
+        assert!(s.push_endpoint(&alice).unwrap().is_some());
+
+        // Matching 410 Gone deletes both endpoint and tags.
+        assert!(
+            s.step(|t| t.delete_push_endpoint_if_matches(
+                &alice,
+                "https://push.example.com/a2",
+                "tok_aaaaaaaaaaaaaaaa2"
+            ))
+            .unwrap()
+        );
+        assert!(s.push_endpoint(&alice).unwrap().is_none());
+
+        // Revocation cleanup removes revoked nodes' push registrations.
+        s.step(|t| t.put_net_revoked(&bob.0, b"revoked-rec"))
+            .unwrap();
+        assert_eq!(s.step(|t| t.prune_revoked_push_endpoints()).unwrap(), 1);
+        assert!(s.push_endpoint(&bob).unwrap().is_none());
+        assert!(s.push_endpoints_all().unwrap().is_empty());
     }
 }

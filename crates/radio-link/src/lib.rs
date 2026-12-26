@@ -340,7 +340,9 @@ pub use link_sched::{
 use mesh_core::msg::Kind as MsgKind;
 use mesh_core::{Bound, Defer, IngressOutcome, MsgKey, NodeId, Refusal};
 use mesh_link::arq::{Arq, Feedback, ReceiveWindow, Received, Started, Timing};
-use mesh_link::auth::{LinkKey, MessageDigest, TagLen, open, seal};
+use mesh_link::auth::{
+    LinkKey, MessageDigest, TagLen, decrypt_unverified, seal, seal_with, verify_tag,
+};
 use mesh_link::ident::PROBE_MIN;
 use mesh_link::pairkey::{self, pair_key};
 use mesh_link::trickle::Trickle;
@@ -690,7 +692,7 @@ enum Sort {
     Hello,
     Announce,
     Probe,
-    Pong,
+    Pong(Addr),
 }
 
 impl Sort {
@@ -1040,7 +1042,12 @@ impl Link {
                 boot: self.boot,
                 nonce: p.nonce,
             };
-            let bytes = seal(&LinkKey(p.pair), self.cfg.tag, frame.encode());
+            let bytes = seal_with(
+                &self.cfg.key,
+                &LinkKey(p.pair),
+                self.cfg.tag,
+                frame.encode(),
+            );
             self.queue.push_back(Out {
                 limited_feedback: false,
                 bytes,
@@ -1398,7 +1405,7 @@ impl Link {
             reply,
         };
         let key = reply_to.digest.reply_key(&LinkKey(pair));
-        let bytes = seal(&key, self.cfg.tag, frame.encode());
+        let bytes = seal_with(&self.cfg.key, &key, self.cfg.tag, frame.encode());
         let ans_key = (transfer, reply_to.total);
         if self.answered.get(&ans_key) == Some(&None) {
             self.queue.push_back(Out {
@@ -1687,27 +1694,32 @@ impl Link {
     /// once with the feedback floor, and returns a random delay in
     /// `0..=floor`.
     pub fn on_frame(&mut self, now: Time, unit: &[u8], jitter: impl FnOnce(Time) -> Time) {
-        match unit.first().copied() {
-            Some(REPLY_BYTE) => {
-                self.on_reply(now, unit);
-                return;
-            }
-            Some(PROBE_BYTE) => {
-                self.on_probe(now, unit);
-                return;
-            }
-            Some(PONG_BYTE) => {
-                self.on_pong(now, unit);
-                return;
-            }
-            _ => {}
-        }
-        let Some(bytes) = open(&self.cfg.key, self.cfg.tag, unit) else {
+        let Some((bytes, tag)) = decrypt_unverified(&self.cfg.key, self.cfg.tag, unit) else {
             self.stats.rx_bad_tag += 1;
             self.channel_used(false);
             return;
         };
-        let Ok(frame) = Frame::decode(bytes) else {
+        match bytes.first().copied() {
+            Some(REPLY_BYTE) => {
+                self.on_reply(now, &bytes, tag);
+                return;
+            }
+            Some(PROBE_BYTE) => {
+                self.on_probe(now, &bytes, tag);
+                return;
+            }
+            Some(PONG_BYTE) => {
+                self.on_pong(now, &bytes, tag);
+                return;
+            }
+            _ => {}
+        }
+        if !verify_tag(&self.cfg.key, self.cfg.tag, &bytes, tag) {
+            self.stats.rx_bad_tag += 1;
+            self.channel_used(false);
+            return;
+        }
+        let Ok(frame) = Frame::decode(&bytes) else {
             self.stats.rx_malformed += 1;
             self.channel_used(false);
             return;
@@ -2045,16 +2057,14 @@ impl Link {
 
     /// Verify the Reply using the key saved for this transfer and receiver
     /// before settling the attempt (`spec/link.md`, Replies, "Taking one").
-    fn on_reply(&mut self, now: Time, unit: &[u8]) {
-        let tag = self.cfg.tag.bytes();
-        let header = unit.len().checked_sub(tag).map(|n| &unit[..n]);
-        let Some(Ok(Frame::Reply {
+    fn on_reply(&mut self, now: Time, frame_bytes: &[u8], tag: &[u8]) {
+        let Ok(Frame::Reply {
             src,
             to,
             boot,
             seq,
             reply,
-        })) = header.map(Frame::decode)
+        }) = Frame::decode(frame_bytes)
         else {
             self.stats.rx_malformed += 1;
             self.channel_used(false);
@@ -2080,7 +2090,12 @@ impl Link {
             }
             return;
         };
-        if open(&self.waiting[&attempt].reply_key, self.cfg.tag, unit).is_none() {
+        if !verify_tag(
+            &self.waiting[&attempt].reply_key,
+            self.cfg.tag,
+            frame_bytes,
+            tag,
+        ) {
             self.stats.rx_bad_tag += 1;
             return;
         }
@@ -2109,19 +2124,17 @@ impl Link {
         self.settle_if_answered(now);
     }
 
-    /// A unit whose first byte says Probe: tagged with the pair key of the
-    /// bound neighbor at `src`. Validating it updates `heard` (never
-    /// `heard_us`, so one-way links cannot flap) and enqueues a pair-keyed
-    /// [`Frame::Pong`] echoing `(boot, nonce)`.
-    fn on_probe(&mut self, now: Time, unit: &[u8]) {
-        let tag = self.cfg.tag.bytes();
-        let header = unit.len().checked_sub(tag).map(|n| &unit[..n]);
-        let Some(Ok(Frame::Probe {
+    /// A decrypted candidate frame whose first byte says Probe: tagged with
+    /// the pair key of the bound neighbor at `src`. Validating it updates
+    /// `heard` (never `heard_us`, so one-way links cannot flap) and enqueues a
+    /// pair-keyed [`Frame::Pong`] echoing `(boot, nonce)`.
+    fn on_probe(&mut self, now: Time, frame_bytes: &[u8], tag: &[u8]) {
+        let Ok(Frame::Probe {
             src,
             to,
             boot,
             nonce,
-        })) = header.map(Frame::decode)
+        }) = Frame::decode(frame_bytes)
         else {
             self.stats.rx_malformed += 1;
             self.channel_used(false);
@@ -2138,7 +2151,7 @@ impl Link {
         if boot != n.boot {
             return;
         }
-        if open(&LinkKey(n.pair), self.cfg.tag, unit).is_none() {
+        if !verify_tag(&LinkKey(n.pair), self.cfg.tag, frame_bytes, tag) {
             self.stats.rx_bad_tag += 1;
             return;
         }
@@ -2153,33 +2166,36 @@ impl Link {
             boot,
             nonce,
         };
-        let bytes = seal(&LinkKey(n.pair), self.cfg.tag, pong.encode());
-        let Some(bytes) =
-            mesh_link::coalesce_pong(self.queue.iter_mut().map(|out| &mut out.bytes), bytes)
-        else {
+        let bytes = seal_with(&self.cfg.key, &LinkKey(n.pair), self.cfg.tag, pong.encode());
+        let Some(bytes) = mesh_link::coalesce_pong_by_dest(
+            self.queue.iter_mut().filter_map(|out| match out.sort {
+                Sort::Pong(dest) => Some((dest, &mut out.bytes)),
+                _ => None,
+            }),
+            src,
+            bytes,
+        ) else {
             return;
         };
         self.queue.push_back(Out {
             limited_feedback: false,
             bytes,
-            sort: Sort::Pong,
+            sort: Sort::Pong(src),
             round: None,
             origin: None,
         });
     }
 
-    /// A unit whose first byte says Pong: tagged with the pair key of `src`.
-    /// Echoing our current `boot` and outstanding `nonce` is two-way proof
-    /// that `src` hears us, immediately reviving its down binding.
-    fn on_pong(&mut self, now: Time, unit: &[u8]) {
-        let tag = self.cfg.tag.bytes();
-        let header = unit.len().checked_sub(tag).map(|n| &unit[..n]);
-        let Some(Ok(Frame::Pong {
+    /// A decrypted candidate frame whose first byte says Pong: tagged with the
+    /// pair key of `src`. Echoing our current `boot` and outstanding `nonce` is
+    /// two-way proof that `src` hears us, immediately reviving its down binding.
+    fn on_pong(&mut self, now: Time, frame_bytes: &[u8], tag: &[u8]) {
+        let Ok(Frame::Pong {
             src,
             to,
             boot,
             nonce,
-        })) = header.map(Frame::decode)
+        }) = Frame::decode(frame_bytes)
         else {
             self.stats.rx_malformed += 1;
             self.channel_used(false);
@@ -2193,7 +2209,7 @@ impl Link {
             self.stats.rx_unbound += 1;
             return;
         };
-        if open(&LinkKey(n.pair), self.cfg.tag, unit).is_none() {
+        if !verify_tag(&LinkKey(n.pair), self.cfg.tag, frame_bytes, tag) {
             self.stats.rx_bad_tag += 1;
             return;
         }
@@ -2307,7 +2323,7 @@ impl Link {
             Sort::Hello => s.tx_hellos += 1,
             Sort::Announce => s.tx_announces += 1,
             Sort::Probe => s.tx_probes += 1,
-            Sort::Pong => s.tx_pongs += 1,
+            Sort::Pong(_) => s.tx_pongs += 1,
         }
         Some(out.bytes)
     }

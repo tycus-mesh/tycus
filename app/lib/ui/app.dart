@@ -65,7 +65,11 @@ class _StartupState extends ConsumerState<Startup> with WidgetsBindingObserver {
   StreamSubscription<NetworkKind>? _connectivity;
   VoidCallback? _cancelMsgWatcher;
   VoidCallback? _cancelKeepRunning;
+  IosQuicLifecycle? _quicLifecycle;
+  IosBackgroundRefreshHandler? _bgRefresh;
+  IosPushCoordinator? _push;
   ProviderSubscription<AsyncValue<Status>>? _metaSync;
+  late final OpenScreens _openScreens;
   late final SessionActions _actions;
   NetworkKind? _lastNetwork;
 
@@ -73,11 +77,36 @@ class _StartupState extends ConsumerState<Startup> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    final initialState = WidgetsBinding.instance.lifecycleState;
+    _backgrounded =
+        initialState == AppLifecycleState.paused ||
+        initialState == AppLifecycleState.hidden;
+    _openScreens = ref.read(openScreensProvider);
     _actions = ref.read(sessionActionsProvider);
     _actions.onSwitchProfile = _switchProfile;
     _actions.onAddProfile = _addProfile;
     _actions.onRestoreProfile = _restoreNewProfile;
     _actions.onRemoveProfile = _removeProfile;
+    if (Platform.isIOS || ref.read(notificationsProvider) is IosNotifications) {
+      bool isNodeLive() =>
+          mounted && _started && !_starting && _activeDataDir != null;
+      _quicLifecycle = IosQuicLifecycle(
+        isActive: isNodeLive,
+        onSetQuicSuspended: (suspended) =>
+            ref.read(facadeProvider).setQuicSuspended(suspended),
+        onNetworkChanged: () => ref.read(facadeProvider).networkChanged(),
+        initialState: initialState,
+      );
+      _bgRefresh = IosBackgroundRefreshHandler(
+        isActive: () => isNodeLive() && !_transitioning,
+        onNetworkChanged: () => ref.read(facadeProvider).networkChanged(),
+        quicLifecycle: _quicLifecycle,
+      )..attach();
+    }
+    _push = ref.read(iosPushCoordinatorProvider);
+    if (_push != null) {
+      unawaited(_push!.attach());
+    }
     // Sweep any leftover `share_plus` export cache on every app start,
     // including a Welcome launch with no profile yet (spec/vault.md §4.3).
     unawaited(
@@ -95,7 +124,10 @@ class _StartupState extends ConsumerState<Startup> with WidgetsBindingObserver {
       _actions.activeDataDir = null;
     }
     WidgetsBinding.instance.removeObserver(this);
+    _bgRefresh?.detach();
+    _push?.detach();
     _cancelMsgWatcher?.call();
+    _openScreens.list = null;
     _cancelKeepRunning?.call();
     _metaSync?.close();
     unawaited(_taps?.cancel());
@@ -111,16 +143,38 @@ class _StartupState extends ConsumerState<Startup> with WidgetsBindingObserver {
         state == AppLifecycleState.hidden) {
       _backgrounded = true;
       _autoRetriedOnResume = false;
+      if (state == AppLifecycleState.paused) {
+        unawaited(
+          _quicLifecycle?.onPaused().catchError(
+            (Object e) => debugPrint('quic onPaused: ${errorDetail(e)}'),
+          ),
+        );
+      }
     } else if (state == AppLifecycleState.resumed) {
       ref.read(screenPrivacyGuardProvider).resync();
-      if (_backgrounded && _started) {
+      if (_started) {
+        final wasBackgrounded = _backgrounded;
         _backgrounded = false;
-        ref
-            .read(facadeProvider)
-            .networkChanged()
-            .catchError(
-              (Object e) => debugPrint('networkChanged: ${errorDetail(e)}'),
-            );
+        if (_quicLifecycle case final lifecycle?) {
+          unawaited(
+            lifecycle
+                .onResumed(notifyNetworkChanged: wasBackgrounded)
+                .catchError(
+                  (Object e) => debugPrint('quic onResumed: ${errorDetail(e)}'),
+                ),
+          );
+          if (wasBackgrounded) {
+            unawaited(_push?.sync());
+          }
+        } else if (wasBackgrounded) {
+          ref
+              .read(facadeProvider)
+              .networkChanged()
+              .catchError(
+                (Object e) => debugPrint('networkChanged: ${errorDetail(e)}'),
+              );
+          unawaited(_push?.sync());
+        }
       } else if (!_started &&
           !_starting &&
           !_transitioning &&
@@ -139,11 +193,17 @@ class _StartupState extends ConsumerState<Startup> with WidgetsBindingObserver {
           ),
         );
       }
+      // Cancel any in-flight background refresh AFTER `lifecycle.onResumed`
+      // clears `_paused`, so `endRefresh()` keeps the live QUIC connection up
+      // instead of tearing it down right as the user opens the app.
+      _bgRefresh?.cancel(result: true);
     }
   }
 
-  /// Stops the Android foreground service, if this session started it.
+  /// Stops the platform background runner (Android foreground service or
+  /// iOS `BGAppRefreshTask`), if this session started it.
   Future<void> _stopForegroundService(ProviderContainer container) async {
+    _bgRefresh?.cancel(result: false);
     _cancelKeepRunning?.call();
     _cancelKeepRunning = null;
     if (!_keepRunningStarted) return;
@@ -155,12 +215,15 @@ class _StartupState extends ConsumerState<Startup> with WidgetsBindingObserver {
 
   Future<void> _teardownSession({bool stopForegroundService = false}) async {
     final container = ProviderScope.containerOf(context, listen: false);
+    _bgRefresh?.cancel(result: false);
+    _quicLifecycle?.reset();
     _cancelMsgWatcher?.call();
     _cancelMsgWatcher = null;
+    _openScreens.list = null;
     if (stopForegroundService) await _stopForegroundService(container);
     _metaSync?.close();
     _metaSync = null;
-    // Keep `_taps` subscribed across restarts: AndroidNotifications._taps is a
+    // Keep `_taps` subscribed across restarts: Notifications._taps is a
     // single-subscription stream, and `_open` ignores taps while `!_started`.
     unawaited(_shares?.cancel());
     _shares = null;
@@ -181,6 +244,7 @@ class _StartupState extends ConsumerState<Startup> with WidgetsBindingObserver {
     try {
       await container.read(radioControlProvider).stopAll();
     } catch (_) {}
+    await _push?.onSessionStopped();
     await container.read(facadeProvider).stop();
     unawaited(
       VaultOrchestrator.sweepShareCache(container.read(shareCacheDirProvider)),
@@ -311,6 +375,10 @@ class _StartupState extends ConsumerState<Startup> with WidgetsBindingObserver {
           (e) => show("Couldn't keep running in the background", e),
         );
       }
+      // Register the root route before watchNewMessages starts so messages
+      // pulled during cold startup while Home is mounting still see
+      // listInFront == true.
+      _openScreens.list = ModalRoute.of(context);
       _cancelMsgWatcher?.call();
       _cancelMsgWatcher = watchNewMessages(
         container,
@@ -323,12 +391,10 @@ class _StartupState extends ConsumerState<Startup> with WidgetsBindingObserver {
           .catchError((Object e) => show("Couldn't set up the radios", e));
       // Clean up any temporary backup/import/media files left in tempDir from a prior run.
       unawaited(
-        container
-            .read(tempDirProvider)()
-            .then((tmp) {
-              cleanTempBackupFiles(tmp);
-              cleanTempMediaFiles(tmp);
-            }, onError: (_) {}),
+        container.read(tempDirProvider)().then((tmp) {
+          cleanTempBackupFiles(tmp);
+          cleanTempMediaFiles(tmp);
+        }, onError: (_) {}),
       );
       final net = container.read(netConnectivityProvider);
       unawaited(_connectivity?.cancel());
@@ -342,6 +408,7 @@ class _StartupState extends ConsumerState<Startup> with WidgetsBindingObserver {
               .catchError(
                 (Object e) => debugPrint('networkChanged: ${errorDetail(e)}'),
               );
+          unawaited(_push?.sync());
         }
       }, onError: (_) {});
       net.current().then((kind) => _lastNetwork ??= kind, onError: (_) {});
@@ -363,7 +430,18 @@ class _StartupState extends ConsumerState<Startup> with WidgetsBindingObserver {
         (payload) => payload == null ? null : _openIncomingShare(payload),
         onError: (Object e) => debugPrint('pending share: ${errorDetail(e)}'),
       );
-      setState(() => _started = true);
+      setState(() {
+        _started = true;
+        _starting = false;
+      });
+      unawaited(
+        _quicLifecycle
+            ?.syncLifecycle(WidgetsBinding.instance.lifecycleState)
+            .catchError(
+              (Object e) => debugPrint('quic syncLifecycle: ${errorDetail(e)}'),
+            ),
+      );
+      unawaited(_push?.onSessionStarted(dir));
       _metaSync?.close();
       _metaSync = container.listen(
         statusProvider,
@@ -372,6 +450,9 @@ class _StartupState extends ConsumerState<Startup> with WidgetsBindingObserver {
       );
       return true;
     } catch (e) {
+      _cancelMsgWatcher?.call();
+      _cancelMsgWatcher = null;
+      _openScreens.list = null;
       if (nodeStarted) {
         try {
           await facade.stop();
@@ -673,6 +754,7 @@ class _StartupState extends ConsumerState<Startup> with WidgetsBindingObserver {
         target.dataDir,
       );
       if (!removingActive) {
+        await _push?.onProfileRemoved(target.dataDir, clearFacade: false);
         await facade.deleteProfile(root, profileId);
         await VaultOrchestrator.deleteAliases(keystore, aliasesToDelete);
         container.invalidate(profilesProvider);
@@ -687,6 +769,7 @@ class _StartupState extends ConsumerState<Startup> with WidgetsBindingObserver {
         _error = null;
       });
       toreDown = true;
+      await _push?.onProfileRemoved(target.dataDir);
       await _teardownSession();
       final next = await facade.deleteProfile(root, profileId);
       await VaultOrchestrator.deleteAliases(keystore, aliasesToDelete);
@@ -768,6 +851,7 @@ class _StartupState extends ConsumerState<Startup> with WidgetsBindingObserver {
       final root = await container.read(profileRootDirProvider.future);
       final facade = container.read(facadeProvider);
       final keystore = container.read(vaultKeystoreProvider);
+      await _push?.onProfileRemoved(targetDir, clearFacade: false);
       final aliases = await facade.vaultWipeDir(root, targetDir);
       await VaultOrchestrator.deleteAliases(keystore, aliases);
       await _stopForegroundService(container);

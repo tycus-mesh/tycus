@@ -1,7 +1,6 @@
 //! End-to-end `app_core` mutable group mailbox tests: `Conversation.mailboxes`,
 //! `set_group_mailboxes` (add, reorder, remove, clear, 8-mailbox cap, validation,
-//! `changes()` ticks), and `refresh_group_mailboxes` (resending `Join` after
-//! operator approval).
+//! `changes()` ticks), open admission, and `refresh_group_mailboxes`.
 
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -51,16 +50,6 @@ fn wait_until(what: &str, f: impl Fn() -> bool) {
     }
 }
 
-fn home_dropped(home: &std::path::Path, reason: &str) -> u64 {
-    let mut c = Client::connect(&home.join("app.sock"), "node").unwrap();
-    c.status()
-        .unwrap()
-        .dropped
-        .get(reason)
-        .copied()
-        .unwrap_or(0)
-}
-
 fn home_mailbox_groups(home: &std::path::Path) -> u64 {
     let mut c = Client::connect(&home.join("app.sock"), "node").unwrap();
     c.status_with_rows()
@@ -93,10 +82,10 @@ fn app_core_set_and_refresh_group_mailboxes() {
         "--origination",
     ]);
     let mut conf = std::fs::read_to_string(home.join("node.conf")).unwrap();
-    conf += "mailbox 67108864\nrefresh 2\n";
+    conf += "mailbox 16777216\nrefresh 2\n";
     std::fs::write(home.join("node.conf"), &conf).unwrap();
 
-    let mut home_proc = spawn_node(h);
+    let home_proc = spawn_node(h);
     Client::wait(&home.join("app.sock"), "node", Duration::from_secs(20)).unwrap();
 
     // Start embedded phone node and enroll against `home`.
@@ -124,6 +113,15 @@ fn app_core_set_and_refresh_group_mailboxes() {
     let c = conv();
     assert!(c.has_mailbox);
     assert_eq!(c.mailboxes, vec![home_id.clone()]);
+    // Open admission: home immediately starts serving the new group with no
+    // `mailbox_allow` configuration and confirms via JoinAck without any message send.
+    wait_until("home serving newly created group", || {
+        home_mailbox_groups(&home) == 1
+    });
+    wait_until(
+        "home confirmed via JoinAck without sending a message",
+        || conv().unconfirmed_mailboxes.is_empty(),
+    );
 
     // Validation errors: invalid hex, self, duplicates, >8, unknown conv.
     assert!(app_core::set_group_mailboxes(&conv_id, vec!["not-hex".into()]).is_err());
@@ -157,54 +155,85 @@ fn app_core_set_and_refresh_group_mailboxes() {
     app_core::set_group_mailboxes(&conv_id, vec![mb2.clone(), home_id.clone()]).unwrap();
     assert_eq!(conv().mailboxes, vec![mb2.clone(), home_id.clone()]);
 
-    // Clear all mailboxes (off-grid mode).
+    // Clear all mailboxes (off-grid mode) and confirm home drops the group.
     app_core::set_group_mailboxes(&conv_id, vec![]).unwrap();
     let c = conv();
     assert!(!c.has_mailbox);
     assert!(c.mailboxes.is_empty());
+    wait_until("home dropped group after clear", || {
+        home_mailbox_groups(&home) == 0
+    });
 
-    // Re-add `home_id` BEFORE approval, wait for `home` to actually receive and
-    // drop that unapproved Join (so it is no longer queued on the phone), then
-    // restart `home` with `mailbox_allow`, verify it is still NOT serving, and
-    // confirm `refresh_group_mailboxes` is what gets `home` serving.
-    let dropped_before = home_dropped(&home, "mailbox_join_unapproved");
+    // Re-add `home_id`: admitted immediately at a bumped capability version and
+    // confirmed via JoinAck(v2) without sending a message.
     app_core::set_group_mailboxes(&conv_id, vec![home_id.clone()]).unwrap();
     let c = conv();
     assert!(c.has_mailbox);
     assert_eq!(c.mailboxes, vec![home_id.clone()]);
-
-    wait_until("home received and dropped unapproved Join", || {
-        home_dropped(&home, "mailbox_join_unapproved") > dropped_before
-            && app_core::status().unwrap().held.is_empty()
-    });
-    assert_eq!(home_mailbox_groups(&home), 0);
-
-    drop(home_proc);
-    let mut approved = std::fs::read_to_string(home.join("node.conf")).unwrap();
-    approved.push_str(&format!("mailbox_allow {conv_id}\n"));
-    std::fs::write(home.join("node.conf"), approved).unwrap();
-    home_proc = spawn_node(h);
-    Client::wait(&home.join("app.sock"), "node", Duration::from_secs(20)).unwrap();
-
-    wait_until("phone reconnected to home", || {
-        app_core::peers()
-            .unwrap()
-            .iter()
-            .any(|p| p.id == home_id && p.up)
-    });
-    // Still not serving before explicit refresh_group_mailboxes!
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(home_mailbox_groups(&home), 0);
-
-    let ticks_before_refresh = ticks.load(Ordering::Relaxed);
-    app_core::refresh_group_mailboxes(&conv_id).unwrap();
-
-    wait_until("home serving group after refresh_group_mailboxes", || {
+    wait_until("home serving group after re-add", || {
         home_mailbox_groups(&home) == 1
     });
+    wait_until("home mailbox confirmed after re-add via JoinAck", || {
+        conv().unconfirmed_mailboxes.is_empty()
+    });
+
+    // Explicit refresh_group_mailboxes re-sends Join and emits a change tick.
+    let ticks_before_refresh = ticks.load(Ordering::Relaxed);
+    app_core::refresh_group_mailboxes(&conv_id).unwrap();
     wait_until("changes tick after refresh_group_mailboxes", || {
         ticks.load(Ordering::Relaxed) > ticks_before_refresh
     });
+    assert_eq!(home_mailbox_groups(&home), 1);
+
+    // dismiss_mailbox_full_notices succeeds on an admin conversation and
+    // rejects unknown conversation tags.
+    assert!(conv().full_refused_mailboxes.is_empty());
+    app_core::dismiss_mailbox_full_notices(&conv_id).unwrap();
+    assert!(app_core::dismiss_mailbox_full_notices(&"ff".repeat(16)).is_err());
+
+    // Fast pending-message retry on JoinAck: create a second chat and send a
+    // message while `home` is offline so the message misses the mailbox and
+    // starts with the full 10-minute default `msg_ttl_s`. When `home` returns
+    // and answers `Join` with `JoinAck`, the admin confirms `home` and shortens
+    // the pending deadline to ~2s so the message settles as `Stored` in seconds
+    // rather than waiting 10 minutes.
+    drop(home_proc);
+    wait_until("phone link to home dropped", || {
+        app_core::status().unwrap().links_up.is_empty()
+    });
+    let conv2_id = app_core::create("FastRetry").unwrap();
+    let conv2 = || {
+        app_core::conversations()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == conv2_id)
+            .expect("conv2 exists")
+    };
+    assert_eq!(conv2().unconfirmed_mailboxes, vec![home_id.clone()]);
+    app_core::send(&conv2_id, "raced with join").unwrap();
+    wait_until("message pending while home offline", || {
+        app_core::history(&conv2_id)
+            .unwrap()
+            .iter()
+            .any(|m| m.text == "raced with join" && m.delivery.as_deref() == Some("pending"))
+    });
+
+    let home_proc = spawn_node(h);
+    Client::wait(&home.join("app.sock"), "node", Duration::from_secs(20)).unwrap();
+    wait_until("home confirmed on conv2 via JoinAck", || {
+        conv2().unconfirmed_mailboxes.is_empty()
+    });
+    assert_eq!(conv2().mailboxes, vec![home_id.clone()]);
+    assert!(conv2().full_refused_mailboxes.is_empty());
+    wait_until(
+        "raced message settled as Stored via fast JoinAck retry",
+        || {
+            app_core::history(&conv2_id)
+                .unwrap()
+                .iter()
+                .any(|m| m.text == "raced with join" && m.delivery.as_deref() == Some("stored"))
+        },
+    );
 
     drop(home_proc);
     app_core::stop().unwrap();

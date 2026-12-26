@@ -2,6 +2,7 @@
 /// (spec/media.md §3, §7).
 library;
 
+import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
@@ -227,8 +228,44 @@ class _PhotoBubbleContentState extends ConsumerState<PhotoBubbleContent> {
     if (policy == null || net == null) return;
     if (!shouldAutoDownload(widget.attachment, policy, net)) return;
     _autoAttempted = true;
+    final blobId = widget.attachment.blobId;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _download();
+      if (!mounted || widget.attachment.blobId != blobId) return;
+      unawaited(
+        ref
+            .read(autoDownloadQueueProvider)
+            .run(
+              _download,
+              shouldRun: () {
+                if (!mounted ||
+                    _downloading ||
+                    widget.attachment.blobId != blobId) {
+                  return false;
+                }
+                if (widget.attachment.localPath != null) return false;
+                final currentPolicy = ref.read(mediaAutoDownloadProvider).value;
+                final currentNet = ref.read(networkKindProvider).value;
+                if (currentPolicy == null ||
+                    currentNet == null ||
+                    !shouldAutoDownload(
+                      widget.attachment,
+                      currentPolicy,
+                      currentNet,
+                    )) {
+                  return false;
+                }
+                final current = ref
+                    .read(attachmentStatusProvider(widget.message))
+                    .value;
+                if (current?.localPath != null ||
+                    current?.state == MediaTransferState.downloading ||
+                    current?.state == MediaTransferState.uploading) {
+                  return false;
+                }
+                return true;
+              },
+            ),
+      );
     });
   }
 

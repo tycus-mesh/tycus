@@ -15,9 +15,10 @@ use crate::msg::{Crypto, PUB_LEN, SIG_LEN, Signer};
 
 /// Encoded size of a credential.
 pub const CRED_LEN: usize = 134;
-/// Encoded size of a compact credential inside a `LinkHello` (format 1,
-/// flags 1, serial 4, signature 64: `subject` and `issuer` are implied by
-/// the sender's key, the previous link or the network origination key).
+/// Encoded size of a compact credential inside a `LinkHello` or gateway
+/// `Announce` (format 1, flags 1, serial 4, signature 64: `subject` and
+/// `issuer` are implied by the sender's key, the previous link or the
+/// network origination key).
 pub const COMPACT_CRED_LEN: usize = 1 + 1 + 4 + SIG_LEN;
 /// The bytes the issuer signs (after the domain).
 const SIGNED_LEN: usize = 70;
@@ -28,8 +29,11 @@ const DOMAIN: &[u8] = b"cred";
 
 /// Flag: the subject may add standard nodes (a network admin).
 pub const MAY_ADD: u8 = 1;
-/// Every flag defined; the other bits are 0 (bit 1 is reserved).
-pub const FLAGS_KNOWN: u8 = MAY_ADD;
+/// Flag: the subject may announce a public gateway address
+/// (spec/enroll.md §2; spec/net.md, Announce).
+pub const MAY_GATEWAY: u8 = 1 << 1;
+/// Every flag defined; the other bits are 0.
+pub const FLAGS_KNOWN: u8 = MAY_ADD | MAY_GATEWAY;
 
 /// Longest valid chain.
 pub const MAX_CHAIN: usize = 2;
@@ -153,11 +157,19 @@ pub fn compact_chain_len(count: usize) -> Option<usize> {
     }
 }
 
+/// Compactly encode a single credential (`[format 1][flags 1][serial 4][sig 64]`,
+/// [`COMPACT_CRED_LEN`] bytes), omitting `subject` and `issuer`.
+pub fn encode_compact(c: &Credential) -> [u8; COMPACT_CRED_LEN] {
+    let mut out = [0u8; COMPACT_CRED_LEN];
+    out[0] = FORMAT_V1;
+    out[1] = c.flags;
+    out[2..6].copy_from_slice(&c.serial.to_be_bytes());
+    out[6..].copy_from_slice(&c.sig);
+    out
+}
+
 fn write_compact(c: &Credential, out: &mut Vec<u8>) {
-    out.push(FORMAT_V1);
-    out.push(c.flags);
-    out.extend_from_slice(&c.serial.to_be_bytes());
-    out.extend_from_slice(&c.sig);
+    out.extend_from_slice(&encode_compact(c));
 }
 
 fn read_compact(b: &[u8], subject: [u8; PUB_LEN], issuer: [u8; PUB_LEN]) -> Result<Credential> {
@@ -231,6 +243,28 @@ pub fn decode_chain_compact(
     }
 }
 
+/// Verify a compact depth-1 [`MAY_GATEWAY`] credential carried in a gateway
+/// `Announce` (spec/net.md, Announce): expands via [`decode_chain_compact`]
+/// with implied `subject` and `origination`, checks the 1-credential chain via
+/// [`check_chain`] (including strict Ed25519 verification under `origination`
+/// and network revocations), and requires [`MAY_GATEWAY`] in `flags`.
+pub fn check_gateway_compact(
+    crypto: &dyn Crypto,
+    compact: &[u8; COMPACT_CRED_LEN],
+    subject: &[u8; PUB_LEN],
+    origination: &[u8; PUB_LEN],
+    revoked: &dyn Fn(NodeId) -> bool,
+) -> Result<Credential> {
+    let chain = decode_chain_compact(compact, 1, subject, origination)?;
+    check_chain(crypto, subject, &chain, origination, revoked)?;
+    let cred = chain[0];
+    ensure!(
+        cred.flags & MAY_GATEWAY != 0,
+        "credential lacks *may gateway*"
+    );
+    Ok(cred)
+}
+
 /// The node ids of every key in the chain of the node with key `subject`:
 /// that key, and each credential's subject and issuer (rule 5 reads these).
 pub fn chain_ids(
@@ -280,6 +314,11 @@ pub fn check_chain(
     };
     ensure!(own.subject == *subject, "the chain is for another key");
     for (i, c) in chain.iter().enumerate() {
+        ensure!(
+            c.flags & !FLAGS_KNOWN == 0,
+            "credential {i}: unknown flags {:#x}",
+            c.flags
+        );
         ensure!(c.verifies(crypto), "credential {i}: bad signature");
         let next = chain.get(i + 1).map_or(origination, |n| &n.subject);
         ensure!(
@@ -416,7 +455,7 @@ mod tests {
         let mut v = b;
         v[0] = 2;
         assert!(Credential::decode(&v).is_err(), "version");
-        for flag in [2, 4] {
+        for flag in [4, 8] {
             let mut f = b;
             f[33] = flag;
             assert!(Credential::decode(&f).is_err(), "unknown flag {flag}");
@@ -431,15 +470,17 @@ mod tests {
         let o = n.origin.public();
         // The origination node: no credentials.
         check(&n.origin, &[], &o).unwrap();
-        // Standard node or network admin, issued by the origination node.
-        for flags in [0, MAY_ADD] {
+        // Standard node, network admin, gateway, or both, issued by the origination node.
+        for flags in [0, MAY_ADD, MAY_GATEWAY, MAY_ADD | MAY_GATEWAY] {
             let c = Credential::issue(&n.origin, n.node.public(), flags, 1);
             check(&n.node, &[c], &o).unwrap();
         }
-        // Standard node, through a network admin.
-        let admin = Credential::issue(&n.origin, n.admin.public(), MAY_ADD, 1);
-        let own = Credential::issue(&n.admin, n.node.public(), 0, 1);
-        check(&n.node, &[own, admin], &o).unwrap();
+        // Standard node, through a network admin (with or without MAY_GATEWAY).
+        for admin_flags in [MAY_ADD, MAY_ADD | MAY_GATEWAY] {
+            let admin = Credential::issue(&n.origin, n.admin.public(), admin_flags, 1);
+            let own = Credential::issue(&n.admin, n.node.public(), 0, 1);
+            check(&n.node, &[own, admin], &o).unwrap();
+        }
     }
 
     #[test]
@@ -467,12 +508,16 @@ mod tests {
         // The chain doesn't link up.
         let stray = Credential::issue(&other, n.node.public(), 0, 1);
         refuse(&n.node, &[stray, admin], "issuer is not the next link");
-        // A network admin may only issue flags 0.
-        let bad = Credential::issue(&n.admin, n.node.public(), MAY_ADD, 1);
-        refuse(&n.node, &[bad, admin], "issued a credential with flags");
-        // The issuer's credential lacks *may add* (a standard node).
-        let not_admin = Credential::issue(&n.origin, n.admin.public(), 0, 1);
-        refuse(&n.node, &[own, not_admin], "lacks *may add*");
+        // A network admin may only issue flags 0 (neither MAY_ADD nor MAY_GATEWAY).
+        for bad_flags in [MAY_ADD, MAY_GATEWAY, MAY_ADD | MAY_GATEWAY] {
+            let bad = Credential::issue(&n.admin, n.node.public(), bad_flags, 1);
+            refuse(&n.node, &[bad, admin], "issued a credential with flags");
+        }
+        // The issuer's credential lacks *may add* (a standard node or gateway-only node).
+        for non_admin_flags in [0, MAY_GATEWAY] {
+            let not_admin = Credential::issue(&n.origin, n.admin.public(), non_admin_flags, 1);
+            refuse(&n.node, &[own, not_admin], "lacks *may add*");
+        }
         // Three credentials: a network admin's node acting as one.
         let deep = Key::new(5);
         let third = Credential::issue(&n.node, deep.public(), 0, 1);
@@ -549,10 +594,46 @@ mod tests {
         bad_fmt[0] = FORMAT_V1 + 1;
         assert!(decode_chain_compact(&bad_fmt, 1, &n.node.public(), &o).is_err());
         let mut bad_flags = c1.clone();
-        bad_flags[1] = 0x02;
+        bad_flags[1] = 0x04;
         assert!(decode_chain_compact(&bad_flags, 1, &n.node.public(), &o).is_err());
         assert!(decode_chain_compact(&c1[..c1.len() - 1], 1, &n.node.public(), &o).is_err());
         assert!(decode_chain_compact(&[0u8; 1], 0, &o, &o).is_err());
         assert!(decode_chain_compact(&c2, 3, &n.node.public(), &o).is_err());
+
+        // Compact gateway credential verification.
+        for flags in [MAY_GATEWAY, MAY_ADD | MAY_GATEWAY] {
+            let gw = Credential::issue(&n.origin, n.node.public(), flags, 9);
+            let compact = encode_compact(&gw);
+            assert_eq!(
+                check_gateway_compact(&Real, &compact, &n.node.public(), &o, NONE).unwrap(),
+                gw
+            );
+        }
+        // Lacking MAY_GATEWAY (flags 0 or MAY_ADD only) is refused.
+        for flags in [0, MAY_ADD] {
+            let non_gw = Credential::issue(&n.origin, n.node.public(), flags, 10);
+            let compact = encode_compact(&non_gw);
+            assert!(check_gateway_compact(&Real, &compact, &n.node.public(), &o, NONE).is_err());
+        }
+        // Signed by a network admin (not origination) is refused.
+        let by_admin = Credential::issue(&n.admin, n.node.public(), MAY_GATEWAY, 11);
+        assert!(
+            check_gateway_compact(
+                &Real,
+                &encode_compact(&by_admin),
+                &n.node.public(),
+                &o,
+                NONE
+            )
+            .is_err()
+        );
+        // Revoked subject is refused.
+        let gw = Credential::issue(&n.origin, n.node.public(), MAY_GATEWAY, 12);
+        let node_id = Real.node_id_of(&n.node.public());
+        assert!(
+            check_gateway_compact(&Real, &encode_compact(&gw), &n.node.public(), &o, &|id| id
+                == node_id)
+            .is_err()
+        );
     }
 }

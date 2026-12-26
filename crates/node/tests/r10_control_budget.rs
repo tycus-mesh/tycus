@@ -129,7 +129,7 @@ fn a_control_flood_is_budgeted_but_revocations_get_through() {
         &["alice", "ra", "fake", "bob"],
         &[("alice", "ra"), ("ra", "fake")],
         "cachedref",
-        "",
+        "control_per_min 60\n",
     );
     c.start("alice");
     c.start("ra");
@@ -288,6 +288,7 @@ fn an_expired_revocation_is_resent_when_the_neighbor_is_heard() {
         seq: 1,
         addr: None,
         services: Vec::new(),
+        gateway_cred: None,
         metric: 0,
     }
     .encode()

@@ -90,20 +90,16 @@ fn join_chat_and_create_through_the_facade() {
     let mut text = std::fs::read_to_string(&conf).unwrap();
     // Refreshes often: a revoked mailbox learns of it from the refusal of its
     // next join (see r13_mailbox).
-    text += "mailbox 67108864\nmailbox_blobs 16777216\nrefresh 5\n";
+    text += "mailbox 8388608\nmailbox_blobs 16777216\nrefresh 5\n";
     std::fs::write(&conf, text).unwrap();
-    let start_alice = || {
-        let process = Kill(
-            Command::new(node_bin())
-                .args(["run", a])
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-        Client::wait(&alice.join("app.sock"), "node", Duration::from_secs(20)).unwrap();
-        process
-    };
-    let running_alice = start_alice();
+    let _alice = Kill(
+        Command::new(node_bin())
+            .args(["run", a])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    Client::wait(&alice.join("app.sock"), "node", Duration::from_secs(20)).unwrap();
     let room = cli(&["chat", "create", a, "room"]);
     let token = cli(&["invite", a, "--chat", &room]);
     let alice_sync = || {
@@ -305,40 +301,6 @@ fn join_chat_and_create_through_the_facade() {
         .unwrap();
     assert!(mine.is_admin);
     until(
-        "alice to receive the initial unapproved Join",
-        || {},
-        || {
-            Client::connect(&alice.join("app.sock"), "node")
-                .unwrap()
-                .status()
-                .unwrap()
-                .dropped
-                .contains_key("mailbox_join_unapproved")
-        },
-    );
-    drop(running_alice);
-    let mut config = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&conf)
-        .unwrap();
-    writeln!(config, "mailbox_allow {own}").unwrap();
-    let _alice = start_alice();
-    app_core::network_changed().unwrap();
-    until(
-        "bob to reconnect to alice",
-        || {},
-        || {
-            !Client::connect(&alice.join("app.sock"), "node")
-                .unwrap()
-                .status()
-                .unwrap()
-                .links_up
-                .is_empty()
-        },
-    );
-    let offer = app_core::offer(&own).unwrap();
-    assert!(offer.starts_with("chat2:"), "{offer}");
-    until(
         "alice to serve bob's room as its mailbox",
         || {},
         || {
@@ -354,6 +316,8 @@ fn join_chat_and_create_through_the_facade() {
                 == Some(1)
         },
     );
+    let offer = app_core::offer(&own).unwrap();
+    assert!(offer.starts_with("chat2:"), "{offer}");
 
     // End-to-end Opus voice note on bob's mailbox-backed room: encode WAV ->
     // encrypt -> upload via msg-blob/1 -> publish Plain::Attachment -> wait for

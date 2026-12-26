@@ -1,0 +1,35 @@
+[package]
+name = "push-relay"
+description = "Zero-metadata APNs push notification relay (tycus-push)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tycus-push"
+path = "src/bin/tycus-push.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytes = "1"
+clap = { workspace = true, features = ["env"] }
+data-encoding.workspace = true
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http2", "logging", "ring", "tls12", "webpki-tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pem", "pkcs8", "precomputed-tables", "std"] }
+rand.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

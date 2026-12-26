@@ -11,7 +11,7 @@ use crate::change::{Change, ChangeLog, RowKey, Rows};
 use crate::config::{
     CapPolicy, Class, Config, MAX_ANNOUNCE_LIFETIME_S, Metrics, SEC, SEQNO_LIFETIME_S, Time, us,
 };
-use crate::cred::{self, Credential};
+use crate::cred::{self, COMPACT_CRED_LEN, Credential};
 use crate::ids::{GroupTag, MsgId, MsgKey, NodeId, hash};
 use crate::msg::{
     Announce, Capability, Crypto, Dest, Kind, LinkHello, MAX_ANNOUNCE_LEN, MAX_NET_REVOCATIONS,
@@ -56,12 +56,12 @@ pub use crate::msg::MAX_ROOTS;
 /// Most capabilities a router caches by reference (see
 /// [`NetNode::verified`]). Revoked ones go at every sweep; past this the
 /// one with the lowest reference makes room.
-pub const MAX_VERIFIED: usize = 1024;
+pub const MAX_VERIFIED: usize = 4_096;
 
 /// Most (neighbor, reference) pairs remembered as acknowledged
 /// (see [`NetNode::cap_sent`]). Forgetting one only costs sending that
 /// capability in full once more.
-pub const MAX_CAP_SENT: usize = 4096;
+pub const MAX_CAP_SENT: usize = 16_384;
 
 /// The capability check's verdict.
 enum Authz {
@@ -502,14 +502,14 @@ fn origin_id(env: &impl Env) -> Option<NodeId> {
 /// Maximum dedup (`seen`) records retained across all sources (`Kind::Data`
 /// ingress defers with [`Defer::StateFull`] once reached; short-lived control
 /// and revocations stay exempt).
-pub const MAX_SEEN: usize = 65_536;
+pub const MAX_SEEN: usize = 262_144;
 /// Maximum dedup (`seen`) records retained per source identity (`m.src`) for
 /// `Kind::Data` ingress.
-pub const MAX_SEEN_PER_SRC: usize = 4_096;
+pub const MAX_SEEN_PER_SRC: usize = 16_384;
 /// Maximum `Kind::Data` dedup records admitted from any single authenticated
 /// ingress neighbor (`from`), preventing one admitted peer from exhausting
 /// global `MAX_SEEN` via synthetic `m.src` keypairs.
-pub const MAX_SEEN_PER_PEER: usize = 4_096;
+pub const MAX_SEEN_PER_PEER: usize = 32_768;
 /// Maximum dropped-tree `sought_roots` entries attributable to any single
 /// originating neighbor (prevents one neighbor from evicting honest dropped
 /// trees via Subscribe/Prune churn).
@@ -707,10 +707,11 @@ pub struct NetNode {
     #[cfg_attr(feature = "serde", serde(skip))]
     own: Option<Own>,
     /// What this node's announce offers: its public QUIC address, if it
-    /// is a gateway, and its services ([`NetNode::set_announce`]).
+    /// is a gateway, its services, and its compact gateway credential when
+    /// it is a non-origination gateway ([`NetNode::set_announce`]).
     /// Configuration, not state.
     #[cfg_attr(feature = "serde", serde(skip))]
-    offer: (Option<Host>, Vec<String>),
+    offer: Offer,
     /// The paths known to reach each neighbor, with their cost and whether
     /// they are up. The driver's view, kept here so that every driver
     /// chooses paths alike ([`NetNode::path_to`]); volatile, never a row.
@@ -775,6 +776,14 @@ const ROOT_RETRY_MAX: Time = 1920 * SEC;
 /// A wait drawn uniformly from 0.5 to 1.5 times `gap`.
 fn jittered(env: &mut impl Env, gap: Time) -> Time {
     env.rng().random_range(gap / 2..gap * 3 / 2)
+}
+
+/// What this node's announce offers (configuration, not persisted state).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Offer {
+    addr: Option<Host>,
+    services: Vec<String>,
+    gateway_cred: Option<[u8; COMPACT_CRED_LEN]>,
 }
 
 /// This node's own announce (spec/net.md, Routing, Timing).
@@ -859,7 +868,7 @@ impl NetNode {
             last_heard: BTreeMap::new(),
             routing: None,
             own: None,
-            offer: (None, Vec::new()),
+            offer: Offer::default(),
             paths: BTreeMap::new(),
             changes: ChangeLog::default(),
             sync_undo: Vec::new(),
@@ -2216,21 +2225,60 @@ impl NetNode {
     }
 
     /// Set what this node's announce offers: its public QUIC address
-    /// (a gateway's, spec/enroll.md §6) and its services (spec/app.md §4).
-    /// Refused if a name is invalid or listed twice, or the announce would
-    /// pass [`MAX_ANNOUNCE_LEN`]. Once this node has announced, a change
-    /// is announced at once, with the same sequence number (spec/net.md,
+    /// (a gateway's, spec/enroll.md §6), its services (spec/app.md §4),
+    /// and — when `addr` is set on a non-origination node — its depth-1
+    /// `MAY_GATEWAY` credential issued by the network's origination node.
+    /// Refused if a name is invalid or listed twice, if `addr` is set
+    /// without valid gateway authority, or if the announce would pass
+    /// [`MAX_ANNOUNCE_LEN`]. Once this node has announced, a change is
+    /// announced at once, with the same sequence number (spec/net.md,
     /// Routing, Timing).
     pub fn set_announce(
         &mut self,
         env: &mut impl Env,
         addr: Option<Host>,
         services: Vec<String>,
+        gateway_cred: Option<&Credential>,
     ) -> Result<()> {
+        let compact = match (&addr, gateway_cred) {
+            (None, None) => None,
+            (None, Some(_)) => {
+                anyhow::bail!("gateway credential provided without a public address")
+            }
+            (Some(_), cred) => {
+                let origination = env.origination().ok_or_else(|| {
+                    anyhow::anyhow!("cannot announce a public address before joining a network")
+                })?;
+                let public = env.signer().public();
+                if public == origination {
+                    ensure!(
+                        cred.is_none(),
+                        "origination node does not carry a gateway credential"
+                    );
+                    None
+                } else {
+                    let c = cred.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "non-origination node needs a MAY_GATEWAY credential to announce a public address"
+                        )
+                    })?;
+                    let compact = cred::encode_compact(c);
+                    cred::check_gateway_compact(
+                        env.crypto(),
+                        &compact,
+                        &public,
+                        &origination,
+                        &|id| self.net_revoked.contains_key(&id),
+                    )?;
+                    Some(compact)
+                }
+            }
+        };
         let a = Announce {
             seq: 0,
             addr,
             services,
+            gateway_cred: compact,
             metric: 0,
         };
         let len = a.message_len()?;
@@ -2238,7 +2286,11 @@ impl NetNode {
             len <= MAX_ANNOUNCE_LEN,
             "the announce would be {len} bytes, above {MAX_ANNOUNCE_LEN}: offer fewer or shorter services"
         );
-        let offer = (a.addr, a.services);
+        let offer = Offer {
+            addr: a.addr,
+            services: a.services,
+            gateway_cred: a.gateway_cred,
+        };
         if offer == self.offer {
             return Ok(());
         }
@@ -2252,11 +2304,17 @@ impl NetNode {
         }
     }
 
+    /// Whether this node's own announce currently advertises a public gateway
+    /// address (spec/enroll.md §6; spec/net.md, Announce).
+    pub fn announces_addr(&self) -> bool {
+        self.offer.addr.is_some()
+    }
+
     /// The nearest node offering `service` (spec/app.md §4, `Resolve`):
     /// this node if it does, else the origin with the lowest route metric
     /// among those whose announce lists it, ties to the lower node id.
     pub fn resolve(&self, service: &str) -> Option<NodeId> {
-        if self.offer.1.iter().any(|s| s == service) {
+        if self.offer.services.iter().any(|s| s == service) {
             return Some(self.id);
         }
         self.routing.as_ref()?.resolve(service)
@@ -2296,8 +2354,9 @@ impl NetNode {
         let now = env.now();
         let payload = Announce {
             seq,
-            addr: self.offer.0.clone(),
-            services: self.offer.1.clone(),
+            addr: self.offer.addr.clone(),
+            services: self.offer.services.clone(),
+            gateway_cred: self.offer.gateway_cred,
             metric: 0,
         }
         .encode()?;
@@ -4182,8 +4241,40 @@ impl NetNode {
         // nowhere else: no dedup state, no custody (spec/net.md, Receiving,
         // step 6).
         if m.kind == Kind::Announce {
-            if Announce::from_message(&m).is_err() {
+            let Ok(a) = Announce::from_message(&m) else {
                 return Ok(refuse(env, Refusal::Malformed));
+            };
+            // Gateway announces (`addr.is_some()`) require either the
+            // network's origination key (with no gateway credential) or a
+            // valid 70-byte compact `MAY_GATEWAY` credential issued by the
+            // origination key (spec/net.md, Announce). An identical stored
+            // announce (`known`) already passed verification; revocation of
+            // `m.src` was checked above.
+            if !known && a.addr.is_some() {
+                let Some(origination) = env.origination() else {
+                    return Ok(refuse(env, Refusal::Unauthorized));
+                };
+                let public = m.auth.as_ref().expect("signed").public;
+                if public == origination {
+                    if a.gateway_cred.is_some() {
+                        return Ok(refuse(env, Refusal::Malformed));
+                    }
+                } else {
+                    let Some(compact) = a.gateway_cred.as_ref() else {
+                        return Ok(refuse(env, Refusal::Unauthorized));
+                    };
+                    if cred::check_gateway_compact(
+                        env.crypto(),
+                        compact,
+                        &public,
+                        &origination,
+                        &|id| self.net_revoked.contains_key(&id),
+                    )
+                    .is_err()
+                    {
+                        return Ok(refuse(env, Refusal::Unauthorized));
+                    }
+                }
             }
             // A neighbor with an up stream link delivers announces and
             // withdrawals reliably and in-order over that stream; ignore
@@ -5260,6 +5351,7 @@ mod real_only_tests {
                 seq,
                 addr: None,
                 services: Vec::new(),
+                gateway_cred: None,
                 metric,
             }
             .encode()

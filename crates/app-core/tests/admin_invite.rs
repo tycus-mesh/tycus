@@ -4,7 +4,7 @@
 //! device enrolls with that token.
 
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use node::app::Client;
 use node::invite::Token;
@@ -52,7 +52,7 @@ fn admin_phone_requests_network_invite_with_embedded_chat_offer() {
         "--origination",
     ]);
     let mut conf = std::fs::read_to_string(home.join("node.conf")).unwrap();
-    conf += "mailbox 67108864\n";
+    conf += "mailbox 8388608\n";
     std::fs::write(home.join("node.conf"), conf).unwrap();
 
     let _home = Kill(
@@ -113,7 +113,26 @@ fn admin_phone_requests_network_invite_with_embedded_chat_offer() {
     app_core::reenroll(&refresh_tok).unwrap();
     assert!(app_core::status().unwrap().can_invite);
 
-    // Out-of-range TTL is rejected before dialing.
+    // Maximum 7-day TTL is accepted (including with an embedded chat2: offer);
+    // out-of-range TTL is rejected before dialing.
+    let before_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let week = app_core::network_invite(604_800, Some(&conv_id)).unwrap();
+    let week_decoded = Token::decode(&week).unwrap();
+    assert_eq!(week_decoded.flags, 0);
+    assert!(
+        week_decoded
+            .offer
+            .as_deref()
+            .is_some_and(|o| o.starts_with("chat2:"))
+    );
+    assert!(
+        u64::from(week_decoded.expires) >= before_s + 604_800 - 5,
+        "7-day invite expiry {} was clamped (before_s={before_s})",
+        week_decoded.expires
+    );
     assert!(app_core::network_invite(30, None).is_err());
-    assert!(app_core::network_invite(90_000, None).is_err());
+    assert!(app_core::network_invite(604_801, None).is_err());
 }

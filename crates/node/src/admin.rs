@@ -21,17 +21,17 @@ const STATUS_ERR: u8 = 0x01;
 
 /// Minimum allowed delegated invitation TTL (1 minute, spec/enroll.md §7).
 pub const MIN_TTL_S: u32 = 60;
-/// Maximum allowed delegated invitation TTL (24 hours, spec/enroll.md §7).
-pub const MAX_TTL_S: u32 = 86_400;
+/// Maximum allowed delegated invitation TTL (7 days, spec/enroll.md §7).
+pub const MAX_TTL_S: u32 = 604_800;
 /// Maximum embedded offer length in UTF-8 bytes (spec/enroll.md §7).
 pub const MAX_OFFER_BYTES: usize = 512;
 /// Maximum concurrently usable open invitations allowed globally on the server
 /// (spec/enroll.md §7).
-pub const MAX_OPEN_INVITES: usize = 16;
+pub const MAX_OPEN_INVITES: usize = 256;
 /// Maximum concurrently usable open delegated invitations allowed per
 /// requesting admin (prevents a single admin from starving others,
 /// spec/enroll.md §7).
-pub const MAX_OPEN_INVITES_PER_ADMIN: usize = 4;
+pub const MAX_OPEN_INVITES_PER_ADMIN: usize = 64;
 
 /// Bound on a `CreateInvite` request frame on the wire.
 pub const MAX_REQUEST_BYTES: usize = 2 + 4 + 2 + MAX_OFFER_BYTES;
@@ -372,6 +372,16 @@ mod tests {
         };
         let enc = with_offer.encode().unwrap();
         assert_eq!(CreateInviteReq::decode(&enc).unwrap(), with_offer);
+
+        let max_ttl = CreateInviteReq {
+            ttl_s: MAX_TTL_S,
+            offer: None,
+        };
+        assert_eq!(MAX_TTL_S, 604_800);
+        assert_eq!(MAX_OPEN_INVITES_PER_ADMIN, 64);
+        assert_eq!(MAX_OPEN_INVITES, 256);
+        let enc = max_ttl.encode().unwrap();
+        assert_eq!(CreateInviteReq::decode(&enc).unwrap(), max_ttl);
     }
 
     #[test]
@@ -416,6 +426,13 @@ mod tests {
         raw.extend_from_slice(&0u16.to_be_bytes());
         assert_eq!(
             CreateInviteReq::decode(&raw).unwrap_err().0,
+            AdminErrorCode::Malformed
+        );
+        let mut raw_too_high = vec![OP_CREATE_INVITE, VERSION_1];
+        raw_too_high.extend_from_slice(&604_801u32.to_be_bytes());
+        raw_too_high.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(
+            CreateInviteReq::decode(&raw_too_high).unwrap_err().0,
             AdminErrorCode::Malformed
         );
         // Offer too long

@@ -11,54 +11,63 @@ How encrypted media (photos, voice notes, video) travels in Tycus without crossi
 - **Requires a blob-capable mailbox.** A group with no mailboxes ([mls.md](mls.md) §4, §5), or whose listed mailboxes do not serve `msg-blob/1`, cannot send attachments. A sender refuses before uploading or publishing.
 - **Multiple mailboxes.** On upload, the sender tries the group's mailboxes in list order and stops at the first one that accepts the blob (1× upload bandwidth). Mailboxes do not sync blobs with each other ([mailbox.md](mailbox.md) §1). On download, a receiver probes the group's mailboxes in list order until one serves the blob. When an admin removes a mailbox from a group ([mls.md](mls.md) §4), un-downloaded blobs stored only on that mailbox are no longer retrievable (blobs already in a member's local cache remain readable), and new uploads use the updated list; graceful two-step migration ([mailbox.md](mailbox.md) §3) avoids mid-upload loss during cutover.
 - **No plaintext on the node or mailbox.** The application encrypts before handing ciphertext to its node and decrypts after download. Neither the local node nor the mailbox ever holds the attachment key.
-- **Protocol size bounds.** A blob's ciphertext must be at least **17 bytes** (1 byte of plaintext plus 16-byte AEAD tag; empty blobs are refused) and at most **32 MiB** (`33,554,432` bytes).
+- **Protocol size bounds.** A blob's ciphertext must be at least **17 bytes** (1 byte of plaintext plus 16-byte AEAD tag for legacy format `0x01`; empty blobs are refused; format `0x02` blobs are at least **16,400 bytes**) and at most **32 MiB** (`33,554,432` bytes).
 
 ## 2. Blob encryption and addressing
 
-Each attachment is encrypted with a fresh, uniformly random 32-byte key `K` using chunked **ChaCha20-Poly1305** (RFC 8439) in a STREAM construction:
+Each attachment is encrypted with a fresh, uniformly random 32-byte key `K` using chunked **ChaCha20-Poly1305** (RFC 8439) in a STREAM construction. Two formats are defined:
 
-- **Chunking:** plaintext (`plaintext_size > 0`) is split into consecutive chunks of **65,536 bytes** (64 KiB), with the final chunk between 1 and 65,536 bytes. Each encrypted chunk is its plaintext length plus a 16-byte Poly1305 tag, so every non-final encrypted chunk is **65,552 bytes** (`CHUNK_CIPHER_LEN`).
+- **Format `0x02` (bucket-padded, current):** new uploads use format `0x02` so mailboxes and network observers learn only a coarse power-of-two size bucket instead of exact media byte length.
+  - **Bucket function `padded_plaintext_size(plaintext_size)`:** defined for `1 <= plaintext_size <= MAX_PLAIN_LEN`, where `MAX_PLAIN_LEN = 33,546,240` bytes (the largest plaintext whose chunked-AEAD ciphertext fits 32 MiB: 511 full 64 KiB chunks plus a 57,344-byte final chunk, yielding `33,546,240 + 512 × 16 = 33,554,432` bytes). Plaintexts up to **16 KiB** (`16,384` bytes) pad to `16,384` bytes; larger plaintexts pad up to the next power of two (`32 KiB`, `64 KiB`, `128 KiB`, ..., `16 MiB`, `32 MiB`), clamped at `MAX_PLAIN_LEN` (`33,546,240` bytes).
+  - **Padding:** on encrypt, the sender appends `padded_plaintext_size(plaintext_size) - plaintext_size` zero (`0x00`) bytes to the plaintext stream before chunked encryption. On decrypt, the receiver writes only the first `plaintext_size` decrypted bytes and must verify that every trailing padding byte is `0x00`, rejecting the blob if any padding byte is non-zero.
+- **Format `0x01` (legacy unpadded):** encrypts `plaintext` directly with no padding. Receivers retain full validation and decryption support for format `0x01` so existing attachments remain readable.
+
+Both formats share the same chunked STREAM framing:
+
+- **Chunking:** the plaintext stream (`stream_len = plaintext_size` for format `0x01`, or `padded_plaintext_size(plaintext_size)` for format `0x02`) is split into consecutive chunks of **65,536 bytes** (64 KiB), with the final chunk between 1 and 65,536 bytes. Each encrypted chunk is its plaintext length plus a 16-byte Poly1305 tag, so every non-final encrypted chunk is **65,552 bytes** (`CHUNK_CIPHER_LEN`).
 - **Nonce (12 bytes):** `chunk_index (8 bytes, big-endian, starting at 0) || final_flag (1 byte: 0x00 for non-final chunks, 0x01 for the last chunk) || 0x00 0x00 0x00`.
-- **AAD (17 bytes):** `format (1 byte: 0x01) || group_tag (16 bytes)`. This binds every chunk to its group and format version, preventing cross-group splicing or replay.
+- **AAD (17 bytes):** `format (1 byte: 0x01 or 0x02) || group_tag (16 bytes)`. This binds every chunk to its group and format version, preventing cross-group splicing, replay, or format `0x01`/`0x02` confusion or downgrade (even when `plaintext_size` is an exact power of two ≥ 16 KiB).
 - **Blob bytes:** the concatenation of all encrypted chunks with no per-chunk length prefix. Chunk boundaries are deterministic from `CHUNK_CIPHER_LEN` and `ciphertext_size`.
-- **Length invariant:** for `plaintext_size > 0`, let `chunks = ceil(plaintext_size / 65,536)`. Then:
+- **Length invariant:** for `1 <= plaintext_size <= MAX_PLAIN_LEN`, let `stream_len = plaintext_size` (format `0x01`) or `padded_plaintext_size(plaintext_size)` (format `0x02`), and `chunks = ceil(stream_len / 65,536)`. Then:
 
-  `ciphertext_size == plaintext_size + 16 * chunks`
+  `ciphertext_size == stream_len + 16 * chunks`
 
-  A receiver must check this exact relation against the descriptor's `plaintext_size` and `ciphertext_size`, and verify `17 <= ciphertext_size <= 33,554,432`, before fetching or decrypting.
-- **Blob id (32 bytes):** `SHA-256(blob_bytes)` over the complete concatenated ciphertext.
-  - On upload, the mailbox hashes the received ciphertext and verifies it equals `blob_id` before committing the blob (§4).
-  - On download, the application verifies each chunk's Poly1305 tag as it arrives (detecting corruption or tampering immediately and allowing resume on `65,552`-byte chunk boundaries) and verifies `SHA-256(blob_bytes) == blob_id` on completion. Because `final_flag = 0x01` is authenticated in the final chunk's nonce, truncating a blob at any earlier chunk boundary fails decryption immediately.
+  A receiver must check this exact relation against the descriptor's `format`, `plaintext_size`, and `ciphertext_size`, and verify `17 <= ciphertext_size <= 33,554,432`, before fetching or decrypting.
+- **Blob id (32 bytes):** `SHA-256(blob_bytes)` over the complete concatenated ciphertext (including encrypted padding for format `0x02`).
+  - On upload, the mailbox hashes the received ciphertext and verifies it equals `blob_id` before committing the blob (§4); `msg-blob/1` is format-agnostic and requires no wire changes for format `0x02`.
+  - On download, the application verifies each chunk's Poly1305 tag as it arrives (detecting corruption or tampering immediately and allowing resume on `65,552`-byte chunk boundaries), checks every trailing padding byte is `0x00` (format `0x02`), and verifies `SHA-256(blob_bytes) == blob_id` on completion. Because `final_flag = 0x01` is authenticated in the final chunk's nonce, truncating a blob at any earlier chunk boundary fails decryption immediately.
 
 ## 3. MLS attachment descriptor (`Plain::Attachment`)
 
 Carried as `App` plaintext type **4** ([mls.md](mls.md) §4): `[type = 4][msg_id 8][body]`.
 
-### Format `0x01` body
+### Format `0x01` and `0x02` body
+
+Formats `0x01` (legacy unpadded) and `0x02` (bucket-padded, emitted for new uploads) share the exact same field layout, distinguished by the leading `format` byte:
 
 | Size | Field |
 |---:|---|
-| 1 | `format`: `0x01` |
+| 1 | `format`: `0x01` (legacy unpadded) or `0x02` (bucket-padded) |
 | 1 | `media_kind`: `1` photo, `2` audio, `3` video |
 | 1 | `mime_len` (1 to 64), then `mime` (lowercase ASCII MIME type, e.g. `image/webp`, `image/jpeg`, `audio/ogg`, `video/mp4`) |
 | 32 | `blob_id`: `SHA-256(blob_bytes)` (§2) |
 | 32 | `key`: 32-byte ChaCha20-Poly1305 key (§2) |
-| 4 | `plaintext_size` (bytes, > 0) |
-| 4 | `ciphertext_size` (bytes, 17 to 33,554,432) |
+| 4 | `plaintext_size` (bytes, > 0; true unpadded media size) |
+| 4 | `ciphertext_size` (bytes, 17 to 33,554,432; padded ciphertext size for format `0x02`) |
 | 2 | `width` (pixels; `0` if not applicable, e.g. audio) |
 | 2 | `height` (pixels; `0` if not applicable) |
 | 4 | `duration_ms` (milliseconds; `0` if not applicable, e.g. photo) |
 | 1 | `preview_len` (0 to 64), then `preview` bytes: ThumbHash for photo or video, quantized amplitude peaks (1 byte per bar, `0`–`255`) for audio, or empty |
 | 2 | `caption_len` (0 to 4,000), then `caption` (UTF-8) |
 
-- **Forward compatibility.** An `Attachment` with an unknown `format` byte (not `0x01`) is ignored, like an unknown application message type ([mls.md](mls.md) §4).
-- **Validation (format `0x01`).** A receiver must refuse the message as malformed if:
+- **Forward compatibility.** An `Attachment` with an unknown `format` byte (neither `0x01` nor `0x02`) is ignored, like an unknown application message type ([mls.md](mls.md) §4).
+- **Validation (formats `0x01` and `0x02`).** A receiver must refuse the message as malformed if:
   - `media_kind` is not in `{1, 2, 3}`;
   - `mime_len` is `0` or over `64`, or `mime` contains non-ASCII, uppercase, whitespace, or control bytes;
-  - `plaintext_size == 0`, `ciphertext_size` is outside `17..=33,554,432`, or they violate §2's length invariant;
+  - `plaintext_size == 0`, `ciphertext_size` is outside `17..=33,554,432`, or `(format, plaintext_size, ciphertext_size)` violates §2's length invariant;
   - `preview_len > 64` or `caption_len > 4,000`, or `caption` is not valid UTF-8;
   - any trailing bytes remain after `caption`.
-- **Size and LoRa framing.** Without a caption, a typical photo or voice descriptor is ~120–145 bytes of plaintext (~340–365 bytes on the wire in `net` v5 `CompactRef`), fitting in **2 LoRa frames**. Even with a maximum 4,000-byte caption, the encrypted envelope fits well within the 16,338-byte group payload limit ([net.md](net.md), Data).
+- **Size and LoRa framing.** Without a caption, a typical photo or voice descriptor is ~120–145 bytes of plaintext (~336–440 bytes on the wire in `net` v5 `CompactRef` after 104-byte MLS padding), fitting in **2 LoRa frames**. Even with a maximum 4,000-byte caption, the encrypted envelope fits well within the 16,338-byte group payload limit ([net.md](net.md), Data).
 - **Dedup, acks, and retries.** Identical to `Text` ([mls.md](mls.md) §4): deduplicated by `(sender, msg_id)`; the mailbox sends `Stored` once the MLS `Attachment` message is in its log; if no `Stored` arrives by `Sent.expires_s`, the sender retries the MLS message (re-encrypted in the current epoch, up to 3 attempts) **without re-uploading the blob**.
 
 ## 4. QUIC blob protocol (`msg-blob/1`)
@@ -74,7 +83,7 @@ Carried as `App` plaintext type **4** ([mls.md](mls.md) §4): `[type = 4][msg_id
   2. Server verifies the client's chain against the network's origination key, TLS public key, and its own network revocations ([enroll.md](enroll.md) §2). If valid, it writes its own chain and digest and finishes the stream; otherwise it closes the connection (`CLOSE_CREDENTIALS = 1`).
   3. Client verifies the server's chain against its own network revocations, closing the connection on failure.
   4. Before serving requests, the server rechecks every key in the client's chain against current network revocations and registers the connection in the same event-loop turn. A revocation received during the exchange or after registration closes the connection with `CLOSE_REVOKED = 3` if it names any key in the chain.
-  5. Live `msg-blob/1` connections are bounded globally (**64** connections) and per authenticated node (**4** connections). A connection that would exceed either limit is closed at registration with `CLOSE_BUSY = 4`; closing a connection (or revoking it) releases its slot.
+  5. Live `msg-blob/1` connections are bounded globally (**256** connections) and per authenticated node (**4** connections). A connection that would exceed either limit is closed at registration with `CLOSE_BUSY = 4`; closing a connection (or revoking it) releases its slot.
 
   Unlike `msg-node/1`, `msg-blob/1` does not run a network revocation record sync when digests differ.
 
@@ -84,7 +93,7 @@ After stream 0 succeeds, the client sends one request per subsequent bidirection
 
 A server answers an unknown `version` or `op` with `Err(Unsupported)`, not silence.
 
-The server allows up to 16 active requests across all connections and up to four per authenticated node across its connections. Both uploads and downloads count from stream admission. A full pool returns `Err(Busy)`. The server resets a request after 30 seconds without stream progress or 15 minutes total, including the wait for the peer to finish. A timeout affects only that request. A client may retry an upload or resume a download. A client applies the same two limits to its own requests, with one exception: once an upload's body is written, what the transport still buffers drains at the uplink's speed and shows no progress, so from then on only the 15-minute limit applies, to the rest of the upload and the wait for the reply.
+The server allows up to 64 active requests across all connections and up to eight per authenticated node across its connections. Both uploads and downloads count from stream admission. A full pool returns `Err(Busy)`. The server resets a request after 30 seconds without stream progress or 15 minutes total, including the wait for the peer to finish. A timeout affects only that request. A client may retry an upload or resume a download. A client applies the same two limits to its own requests, with one exception: once an upload's body is written, what the transport still buffers drains at the uplink's speed and shows no progress, so from then on only the 15-minute limit applies, to the rest of the upload and the wait for the reply.
 
 #### `Put` (op `0x01`): upload a blob
 
@@ -166,10 +175,10 @@ Ops `0x03` and `0x04` are reserved for future resumable uploads.
 ## 5. Mailbox blob storage, retention, and eviction
 
 - **Opt-in configuration.** Switched on by `mailbox_blobs <total_bytes>` in `node.conf` (at least **4,096** bytes), separate from `mailbox <bytes>`. Requires `mailbox` to be enabled; configuring `mailbox_blobs` without `mailbox` is a configuration error. As in [mailbox.md](mailbox.md) §1, a node that holds stored blobs whose configuration later omits `mailbox_blobs` refuses to start so a configuration mistake never silently discards media.
-- **Filesystem-backed.** Blobs are stored as immutable files outside SQLite — under `<data>/blobs/<group_tag_hex>/<blob_id_hex>` (or an operator-configured directory) — so media never enters SQLite's WAL or competes with the 64 MiB message/commit log. Incomplete uploads are staged in `<blobs>/.tmp/` and swept on startup.
-- **Group scoping and removal.** Blobs are scoped per group tag. When a group's admin revokes the mailbox's subscribe capability ([mailbox.md](mailbox.md) §3), the mailbox drops the group's entire blob directory along with its message log, serialized with in-flight commits so an upload started before removal cannot recreate the directory.
+- **Filesystem-backed.** Blobs are stored as immutable files outside SQLite — under `<data>/blobs/<group_tag_hex>/<blob_id_hex>` (or an operator-configured directory) — so media never enters SQLite's WAL or competes with the 1 MiB message/commit log. Incomplete uploads are staged in `<blobs>/.tmp/` and swept on startup.
+- **Group scoping and removal.** Blobs are scoped per group tag. When a group's admin revokes the mailbox's subscribe capability or is revoked from the network ([mailbox.md](mailbox.md) §3), the mailbox drops the group's entire blob directory along with its message log, serialized with in-flight commits so an upload started before removal cannot recreate the directory.
 - **Retention (TTL).** Each blob is removed **30 days** after it was stored (measured on the mailbox's own clock), matching message logs ([mailbox.md](mailbox.md) §4).
-- **Per-object accounting and fair-share eviction.** Unlike message logs (which reserve 64 MiB per group at `Join`), blob storage does not reserve quota per group at `Join` and never causes `Join` to return `Refused(full)`. To bound filesystem block, inode, and in-memory index overhead from small blobs, each stored blob is charged `max(ciphertext_size, 4096)` bytes against `mailbox_blobs`, and total stored objects across all groups are capped at **131,072** blobs. The same accounting and limits are reconciled on startup. When committing a new blob pushes total charged bytes above `mailbox_blobs` or total stored blobs above the object cap:
+- **Per-object accounting and fair-share eviction.** Unlike message logs (which reserve 1 MiB per group at `Join`), blob storage does not reserve quota per group at `Join` and never causes `Join` to return `Refused(full)`. To bound filesystem block, inode, and in-memory index overhead from small blobs, each stored blob is charged `max(ciphertext_size, 4096)` bytes against `mailbox_blobs`, and total stored objects across all groups are capped at **131,072** blobs. The same accounting and limits are reconciled on startup. When committing a new blob pushes total charged bytes above `mailbox_blobs` or total stored blobs above the object cap:
   1. When over `mailbox_blobs`, select the served group currently holding the **most total charged bytes** (ties broken by lexicographically smallest `group_tag`). Otherwise (over the object cap only), select the served group holding the **most blobs** (ties broken by most charged bytes, then smallest `group_tag`).
   2. Delete that group's **oldest blob** by stored timestamp (ties broken by smallest `blob_id`), never deleting the blob just being committed.
   3. Repeat until both total charged bytes are at or below `mailbox_blobs` and total blobs are at or below the object cap.
@@ -189,7 +198,7 @@ Blob transfers cross the node–application boundary ([app.md](app.md) §4–§7
 
 - **`state`** is one of `Running`, `Done`, `Failed`, `Cancelled`, or `Unknown`.
 - **Volatile state.** Transfer status is kept in memory only (cleared on node restart). On restart, an application simply re-issues `BlobGet` (resuming from the partial file on disk) or `BlobPut`. Each `BlobPut` or `BlobGet` snapshots `tag`'s current mailbox list when started; an in-flight transfer continues against that snapshotted list if `SetMailboxes` updates `tag` mid-transfer, while subsequent transfers use the updated list.
-- **Permissions and bounds.** Because application and node run as the same user on the same device ([app.md](app.md) §1–§2), the application passes paths its user can read/write. The node bounds concurrent transfers per application (e.g. 4) to cap memory and open sockets.
+- **Permissions and bounds.** Because application and node run as the same user on the same device ([app.md](app.md) §1–§2), the application passes paths its user can read/write. The node bounds concurrent transfers per application (e.g. 8) to cap memory and open sockets.
 
 ## 7. Client media profiles and UX guidance (informative)
 
@@ -209,7 +218,7 @@ Incoming shares stage at most 10 items and 512 MiB in total, including at most 5
 - **Download policy:** Render the `Attachment` bubble immediately from its MLS descriptor (ThumbHash/waveform, dimensions/duration, caption). By default, auto-download photos and voice notes (≤ 2 MiB) whenever a mailbox is IP-reachable (with a user setting for *any IP* / *Wi-Fi only* / *manual*), and **always tap-to-download** for video (and any attachment over 2 MiB).
 - **Received photos:** The app is never given a received photo's bytes. A photo over **4 MiB** is refused before it is downloaded. When a photo's download finishes, the receiver decodes it itself, taking only JPEG, at most **4096 px** a side, at most **10,000** markers and at most **20** scans, scales it to at most **2048 px** on its longest edge as a sender does (Client encoding defaults), and caches its own JPEG encoding of the result, one photo at a time. Any other photo fails the download, and nothing is cached. Markers (`0xff` followed by anything but `0x00` or `0xff`) and scans (`0xff 0xda`) are counted over the whole file, before decoding, because a small file can otherwise keep the decoder busy for minutes. The app's image decoders unpack what they draw at full pixel size, a file of a few hundred kilobytes can claim dimensions that take gigabytes there, and a check of the received file's header does not hold, because two parsers can be made to read different sizes from one file. The cached photo is therefore not byte-identical to what was sent. Other kinds of attachment are cached as received.
 - **Local cache:** Store cached media in a bounded LRU cache (default **512 MiB**) with a manual clear option in Settings, which also removes partial downloads; evicted media can be re-fetched while still retained by the group's mailbox. When local encryption at rest is enabled ([vault.md](vault.md) §4.3), cached blobs are stored as chunked AEAD `.enc` files under `media_cache/blobs/` and played/viewed without writing plaintext media to disk.
-- Identify a local attachment by its conversation, sender and message ID. Look up its MLS-authenticated descriptor in history before returning a file or transfer status. The plaintext cache, resumable download and decryption staging files use `SHA-256("tycus/attachment-cache/v2" || tag || descriptor_v1)`, with the raw 16-byte tag and complete encoded descriptor from §3. Distinct descriptors for the same ciphertext have separate entries. Drop legacy cache entries and partial downloads keyed only by blob ID on upgrade. The mailbox still uses the ciphertext blob ID for network transfers.
+- Identify a local attachment by its conversation, sender and message ID. Look up its MLS-authenticated descriptor in history before returning a file or transfer status. The plaintext cache, resumable download and decryption staging files use `SHA-256("tycus/attachment-cache/v2" || tag || descriptor)`, with the raw 16-byte tag and complete encoded descriptor from §3 (including its leading format byte). Distinct descriptors for the same ciphertext have separate entries. Drop legacy cache entries and partial downloads keyed only by blob ID on upgrade. The mailbox still uses the ciphertext blob ID for network transfers.
 
 ### Deferred work
 

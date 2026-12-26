@@ -6,7 +6,8 @@ use anyhow::{Result, bail, ensure};
 use crate::addr::Host;
 use crate::config::Time;
 use crate::cred::{
-    Credential, MAX_CHAIN, compact_chain_len, decode_chain_compact, encode_chain_compact,
+    COMPACT_CRED_LEN, Credential, FLAGS_KNOWN, MAX_CHAIN, compact_chain_len, decode_chain_compact,
+    encode_chain_compact,
 };
 #[cfg(feature = "modelled")]
 use crate::ids::public_key;
@@ -525,9 +526,11 @@ pub const MAX_SERVICE_LEN: usize = 16;
 
 /// An announce's payload (spec/net.md, Announce): the origin's sequence
 /// number, its public QUIC address if it is a gateway, the services it
-/// offers, and the metric of the route the sender advertises (0 at the
-/// origin, [`WITHDRAWN`] to withdraw). The metric is outside the source
-/// signature ([`NetMessage::set_announce_metric`]).
+/// offers, an optional 70-byte compact `MAY_GATEWAY` credential (present
+/// iff `addr` is set on a non-origination gateway), and the metric of the
+/// route the sender advertises (0 at the origin, [`WITHDRAWN`] to withdraw).
+/// The metric is outside the source signature ([`NetMessage::set_announce_metric`]);
+/// the gateway credential precedes it and is covered by the source signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Announce {
     pub seq: u64,
@@ -535,6 +538,11 @@ pub struct Announce {
     /// Each 1 to [`MAX_SERVICE_LEN`] bytes of `a`-`z`, `0`-`9` and `-`, no
     /// name twice ([`valid_service`]).
     pub services: Vec<String>,
+    /// Compact format-0x01 `MAY_GATEWAY` credential (`[format 1][flags 1][serial 4][sig 64]`)
+    /// issued by the network's origination node. Must be `None` when `addr` is
+    /// `None` or the origin is the origination node; must be `Some` when `addr`
+    /// is `Some` and the origin is a non-origination node.
+    pub gateway_cred: Option<[u8; COMPACT_CRED_LEN]>,
     pub metric: u32,
 }
 
@@ -552,7 +560,15 @@ impl Announce {
     /// whole message's size is the originator's to check
     /// ([`Announce::from_message`]).
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut v = Vec::with_capacity(14 + 18 + self.services.len() * 17);
+        let mut v = Vec::with_capacity(
+            14 + 18
+                + self.services.len() * 17
+                + if self.gateway_cred.is_some() {
+                    COMPACT_CRED_LEN
+                } else {
+                    0
+                },
+        );
         v.extend_from_slice(&self.seq.to_be_bytes());
         Host::put(self.addr.as_ref(), &mut v)?;
         v.push(u8::try_from(self.services.len())?);
@@ -565,12 +581,30 @@ impl Announce {
             v.push(name.len() as u8);
             v.extend_from_slice(name.as_bytes());
         }
+        if let Some(cred) = &self.gateway_cred {
+            ensure!(
+                self.addr.is_some(),
+                "gateway credential without public address"
+            );
+            ensure!(
+                cred[0] == FORMAT_V1,
+                "gateway credential format {}",
+                cred[0]
+            );
+            ensure!(
+                cred[1] & !FLAGS_KNOWN == 0,
+                "unknown gateway credential flags {:#x}",
+                cred[1]
+            );
+            v.extend_from_slice(cred);
+        }
         v.extend_from_slice(&self.metric.to_be_bytes());
         Ok(v)
     }
 
-    /// A payload that ends exactly after the metric, with an address
-    /// family of 0, 1, 4 or 6 and valid, distinct service names
+    /// A payload with an address family of 0, 1, 4 or 6, valid distinct
+    /// service names, optional 70-byte compact format-0x01 gateway credential
+    /// (only when `addr` is `Some`), and ending exactly at the 4-byte metric
     /// (`Malformed` otherwise). The whole message's size is checked by
     /// [`Announce::from_message`].
     pub fn decode(b: &[u8]) -> Result<Self> {
@@ -594,15 +628,31 @@ impl Announce {
             services.push(name);
             i += n;
         }
-        ensure!(
-            b.len() == i + METRIC_LEN,
-            "announce not ending at its metric"
-        );
+        let rest = &b[i..];
+        let (gateway_cred, metric_bytes) = match (addr.is_some(), rest.len()) {
+            (_, METRIC_LEN) => (None, rest),
+            (true, n) if n == COMPACT_CRED_LEN + METRIC_LEN => {
+                let cred: [u8; COMPACT_CRED_LEN] = rest[..COMPACT_CRED_LEN].try_into()?;
+                ensure!(
+                    cred[0] == FORMAT_V1,
+                    "gateway credential format {}",
+                    cred[0]
+                );
+                ensure!(
+                    cred[1] & !FLAGS_KNOWN == 0,
+                    "unknown gateway credential flags {:#x}",
+                    cred[1]
+                );
+                (Some(cred), &rest[COMPACT_CRED_LEN..])
+            }
+            _ => bail!("announce not ending at its metric"),
+        };
         Ok(Self {
             seq,
             addr,
             services,
-            metric: u32::from_be_bytes(b[i..].try_into()?),
+            gateway_cred,
+            metric: u32::from_be_bytes(metric_bytes.try_into()?),
         })
     }
 
@@ -1375,8 +1425,18 @@ mod codec_tests {
             seq: 5,
             addr,
             services: services.iter().map(|s| s.to_string()).collect(),
+            gateway_cred: None,
             metric: 0,
         }
+    }
+
+    fn fake_compact_cred() -> [u8; COMPACT_CRED_LEN] {
+        let mut c = [0u8; COMPACT_CRED_LEN];
+        c[0] = FORMAT_V1;
+        c[1] = crate::cred::MAY_GATEWAY;
+        c[2..6].copy_from_slice(&7u32.to_be_bytes());
+        c[6..].fill(0xab);
+        c
     }
 
     fn announce_msg(a: &Announce) -> NetMessage {
@@ -1447,6 +1507,34 @@ mod codec_tests {
         assert!(Announce::from_message(&announce_msg(&named)).is_ok());
         let over = announce(&[], Some(Host::name(&name(101), 7).unwrap()));
         assert!(Announce::from_message(&announce_msg(&over)).is_err());
+
+        // Non-origination gateway announce with 70-byte compact credential fits
+        // one LoRa broadcast frame for IPv4 (206 B), IPv6 (218 B), and 30-char
+        // DNS names (233 B); 31-char DNS name exceeds MAX_ANNOUNCE_LEN.
+        let cred = fake_compact_cred();
+        let mut gw4 = announce(&[], Some("192.0.2.1:4433".parse().unwrap()));
+        gw4.gateway_cred = Some(cred);
+        assert_eq!(announce_msg(&gw4).encode().unwrap().len(), 206);
+        assert_eq!(Announce::decode(&gw4.encode().unwrap()).unwrap(), gw4);
+        assert!(Announce::from_message(&announce_msg(&gw4)).is_ok());
+
+        let mut gw6 = announce(&[], Some("[2001:db8::1]:4433".parse().unwrap()));
+        gw6.gateway_cred = Some(cred);
+        assert_eq!(announce_msg(&gw6).encode().unwrap().len(), 218);
+        assert_eq!(Announce::decode(&gw6.encode().unwrap()).unwrap(), gw6);
+        assert!(Announce::from_message(&announce_msg(&gw6)).is_ok());
+
+        let mut gw_dns30 = announce(&[], Some(Host::name(&"a".repeat(30), 4433).unwrap()));
+        gw_dns30.gateway_cred = Some(cred);
+        assert_eq!(
+            announce_msg(&gw_dns30).encode().unwrap().len(),
+            MAX_ANNOUNCE_LEN
+        );
+        assert!(Announce::from_message(&announce_msg(&gw_dns30)).is_ok());
+
+        let mut gw_dns31 = announce(&[], Some(Host::name(&"a".repeat(31), 4433).unwrap()));
+        gw_dns31.gateway_cred = Some(cred);
+        assert!(Announce::from_message(&announce_msg(&gw_dns31)).is_err());
     }
 
     #[test]
@@ -1490,6 +1578,41 @@ mod codec_tests {
         assert!(announce(&["chat", "chat"], None).encode().is_err());
         assert!(announce(&[""], None).encode().is_err());
         assert!(announce(&["Chat"], None).encode().is_err());
+
+        // Gateway credential decoder & encoder refusals.
+        let cred = fake_compact_cred();
+        let mut cred_no_addr = announce(&["chat"], None);
+        cred_no_addr.gateway_cred = Some(cred);
+        assert!(cred_no_addr.encode().is_err(), "cred without addr");
+        let mut raw_no_addr = announce(&["chat"], None).encode().unwrap();
+        let tail = raw_no_addr.split_off(raw_no_addr.len() - METRIC_LEN);
+        raw_no_addr.extend_from_slice(&cred);
+        raw_no_addr.extend_from_slice(&tail);
+        assert!(
+            Announce::decode(&raw_no_addr).is_err(),
+            "74 trailing bytes when addr is None"
+        );
+
+        let mut gw = announce(&["chat"], Some("192.0.2.1:4433".parse().unwrap()));
+        gw.gateway_cred = Some(cred);
+        let gw_bytes = gw.encode().unwrap();
+        assert!(Announce::decode(&gw_bytes).is_ok());
+        // Bad format byte in compact credential.
+        let cred_at = gw_bytes.len() - METRIC_LEN - COMPACT_CRED_LEN;
+        let mut bad_fmt = gw_bytes.clone();
+        bad_fmt[cred_at] = 2;
+        assert!(Announce::decode(&bad_fmt).is_err(), "cred format 2");
+        // Unknown flag bit in compact credential.
+        let mut bad_flags = gw_bytes.clone();
+        bad_flags[cred_at + 1] = 0x04;
+        assert!(Announce::decode(&bad_flags).is_err(), "cred unknown flags");
+        // Wrong trailing length (69 + 4 = 73 bytes, 71 + 4 = 75 bytes).
+        let mut short_cred = gw_bytes.clone();
+        short_cred.remove(cred_at + 10);
+        assert!(Announce::decode(&short_cred).is_err(), "73 trailing bytes");
+        let mut long_cred = gw_bytes;
+        long_cred.insert(cred_at + 10, 0);
+        assert!(Announce::decode(&long_cred).is_err(), "75 trailing bytes");
     }
 
     #[test]

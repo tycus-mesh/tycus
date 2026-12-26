@@ -87,7 +87,7 @@ impl<T: Transport> Daemon<T> {
     /// Whether this node dials gateways: it announces no address, and its
     /// configuration asks for some.
     fn dials_gateways(&self) -> bool {
-        self.cfg.public.is_none() && self.cfg.gateways > 0
+        !self.engine.state.node.announces_addr() && self.cfg.gateways > 0
     }
 
     /// The gateways this node has a route to: (metric, origin, the address
@@ -249,6 +249,9 @@ impl<T: Transport> Daemon<T> {
     /// dials gateways; then, while fewer than `gateways` count, choose the
     /// nearest of the others (spec/enroll.md §6, Choosing).
     pub(super) fn choose_gateways(&mut self) -> Result<()> {
+        if self.quic_suspended {
+            return Ok(());
+        }
         let now = now_us();
         let p = (self.cfg.core.announce_s * SEC as f64) as Time;
         // Retain skip history for a period past expiry so consecutive
@@ -406,17 +409,63 @@ impl<T: Transport> Daemon<T> {
 
     /// The host network changed or a mobile app resumed from suspension:
     /// rebind ephemeral QUIC sockets (`port == 0`), clear `Unreachable`
-    /// gateway backoffs (keeping explicit `Refused` full-period skips), and
-    /// re-evaluate gateways immediately.
+    /// gateway backoffs (keeping explicit `Refused` full-period skips),
+    /// re-evaluate gateways immediately, and pull from mailboxes when any
+    /// dialed link is up so missed messages arrive even if the connection did
+    /// not drop (spec/mailbox.md §6).
     pub(super) fn on_network_changed(&mut self) -> Result<()> {
+        if self.quic_suspended {
+            return Ok(());
+        }
         log!("network changed: rebinding ephemeral QUIC sockets and retrying gateways");
         self.net.rebind_quic();
+        #[cfg(feature = "blobs")]
+        self.blobs.on_network_changed();
         let inflight: Vec<NodeId> = self.dialing_gateways.keys().copied().collect();
         for origin in inflight {
             self.cancel_dialing_gateway(origin);
         }
         self.gateway_skip.retain(|_, s| s.failures == 0);
-        self.choose_gateways()
+        self.choose_gateways()?;
+        if self
+            .links
+            .iter()
+            .enumerate()
+            .any(|(i, l)| l.dial && self.net.is_up(i))
+        {
+            self.pull_all()?;
+        }
+        Ok(())
+    }
+
+    /// Suspend or resume QUIC links and dialers cleanly without modifying
+    /// persisted peer rows or affecting LoRa radios. Resuming rebinds
+    /// ephemeral UDP sockets and clears `Unreachable` gateway backoffs before
+    /// restarting dialers so callers do not need a follow-up `network_changed`.
+    pub(super) fn on_set_quic_suspended(&mut self, suspended: bool) -> Result<()> {
+        if self.quic_suspended == suspended {
+            return Ok(());
+        }
+        self.quic_suspended = suspended;
+        if suspended {
+            log!("quic suspended: closing QUIC links and pausing dialers");
+            let inflight: Vec<NodeId> = self.dialing_gateways.keys().copied().collect();
+            for origin in inflight {
+                self.cancel_dialing_gateway(origin);
+            }
+            self.net.suspend_quic();
+            #[cfg(feature = "blobs")]
+            self.blobs.on_network_changed();
+            Ok(())
+        } else {
+            log!("quic resumed: rebinding ephemeral QUIC sockets and restarting dialers");
+            self.net.rebind_quic();
+            #[cfg(feature = "blobs")]
+            self.blobs.on_network_changed();
+            self.gateway_skip.retain(|_, s| s.failures == 0);
+            self.net.resume_quic(&self.links);
+            self.choose_gateways()
+        }
     }
 
     /// Stop dialing the gateway on link `i`. Its row stays, not dialed,

@@ -2,9 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Export compliance (ITSAppUsesNonExemptEncryption): intentionally omitted
-	     until docs/export-compliance.md (EAR §742.15(b) notification + France
-	     decision) is completed; App Store Connect prompts per build until set. -->
+	<!-- Export compliance: standard publicly available open-source cryptography
+	     (15 CFR §734.3(b)(3), §734.7(b), §742.15(b); https://github.com/tycus-mesh/tycus);
+	     France excluded on App Store until an ANSSI declaration is filed.
+	     See docs/export-compliance.md. -->
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>NSCameraUsageDescription</key>
 	<string>Tycus uses the camera to scan QR codes for joining networks and conversations.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
@@ -23,6 +26,12 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>
+		<string>fetch</string>
+		<string>remote-notification</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.circuitdojo.tycus.refresh</string>
 	</array>
 	<key>CFBundleURLTypes</key>
 	<array>

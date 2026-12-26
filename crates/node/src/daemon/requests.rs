@@ -201,6 +201,46 @@ impl<T: Transport> Daemon<T> {
             self.start_remote_invite(ttl_s, offer, reply);
             return Ok(());
         }
+        if let Request::PushRegister {
+            peer,
+            push_url,
+            auth_token,
+            tags,
+        } = req
+        {
+            #[cfg(feature = "push")]
+            self.start_push_request(
+                peer,
+                crate::push::PushReq::Register {
+                    push_url,
+                    auth_token: auth_token.into_string(),
+                    tags,
+                },
+                reply,
+            );
+            #[cfg(not(feature = "push"))]
+            {
+                let _ = (peer, push_url, auth_token, tags);
+                self.engine.hold(Held::App(
+                    reply,
+                    Response::Err("this build was compiled without the `push` feature".into()),
+                ));
+            }
+            return Ok(());
+        }
+        if let Request::PushUnregister { peer } = req {
+            #[cfg(feature = "push")]
+            self.start_push_request(peer, crate::push::PushReq::Unregister, reply);
+            #[cfg(not(feature = "push"))]
+            {
+                let _ = peer;
+                self.engine.hold(Held::App(
+                    reply,
+                    Response::Err("this build was compiled without the `push` feature".into()),
+                ));
+            }
+            return Ok(());
+        }
         if let Request::Next { wait_ms } = req {
             if wait_ms > 0 && !self.engine.inbox_ready(&app) {
                 // Park until a delivery is durable or the wait runs out.
@@ -389,6 +429,7 @@ impl<T: Transport> Daemon<T> {
                 fx.acks.extend(self.engine.inbox.of_group(tag));
                 self.commit_step(fx, None)?;
                 self.pulls.remove(&tag);
+                self.pull_retries.clear(tag);
                 Response::Ok
             }
             Request::GrantPublish { cap } => {
@@ -445,6 +486,9 @@ impl<T: Transport> Daemon<T> {
                 }
                 ensure!(!self.storage_low(), "send refused: storage_low");
                 ensure!(payload.len() <= MAX_UNICAST, "unicast payload too large");
+                #[cfg(feature = "push")]
+                let push_eligible = dest != self.engine.state.node.id
+                    && !matches!(payload.first(), Some(0x10..=0x1F));
                 let (sent, mut fx) =
                     self.run_core(|n, env| match n.send_unicast(env, dest, payload) {
                         Ok(id) => Ok(Ok(id)),
@@ -460,12 +504,20 @@ impl<T: Transport> Daemon<T> {
                         if fx.admitted > 0 {
                             self.commit_step(fx, None)?;
                         }
+                        #[cfg(feature = "push")]
+                        if push_eligible {
+                            self.notify_push_unicast(dest);
+                        }
                         bail!("no route to {dest:?}");
                     }
                     // Refused before anything was recorded.
                     Err(r) => return Err(r.into()),
                 };
                 ensure!(fx.admitted > 0, "no route to {dest:?}");
+                #[cfg(feature = "push")]
+                if push_eligible {
+                    fx.push_unicast.push(dest);
+                }
                 // The core's lifetime for unicast it originates.
                 let core = &self.cfg.core;
                 let lifetime = core.unicast_ttl_s.unwrap_or(core.msg_ttl_s) as u32;
@@ -521,12 +573,18 @@ impl<T: Transport> Daemon<T> {
                 let (text, _) = self.mint_invite(flags, ttl_s, offer, None)?;
                 Response::Token(text)
             }
-            Request::RemoteInvite { .. } | Request::Enroll { .. } => {
+            Request::RemoteInvite { .. }
+            | Request::Enroll { .. }
+            | Request::PushRegister { .. }
+            | Request::PushUnregister { .. } => {
                 unreachable!("handled in on_app")
             }
             Request::RevokeNode { node } => {
                 let r = self.net_revocation(node)?;
-                self.step(None, |n, env| n.revoke_node(env, r))?;
+                self.step(None, |n, env| {
+                    n.revoke_node(env, r)?;
+                    super::mailbox::drop_revoked_admins(n, env)
+                })?;
                 Response::Ok
             }
             Request::ResumeDelegatedEnroll => {
@@ -839,6 +897,125 @@ impl<T: Transport> Daemon<T> {
                 AdminReply::Token(token)
             }
             Err(e) => AdminReply::err(AdminErrorCode::Malformed, format!("{e:#}")),
+        }
+    }
+
+    /// Dial `peer` (or this node's issuer when `peer` is `None`) over
+    /// `msg-push/1` off the event loop.
+    #[cfg(feature = "push")]
+    fn start_push_request(
+        &mut self,
+        peer: Option<NodeId>,
+        req: crate::push::PushReq,
+        reply: oneshot::Sender<Response>,
+    ) {
+        if let Err(e) = req.validate() {
+            self.engine
+                .hold(Held::App(reply, Response::Err(format!("{e:#}"))));
+            return;
+        }
+        let target = peer.or_else(|| {
+            self.network().and_then(|n| {
+                n.chain
+                    .first()
+                    .map(|c| NodeId(identity::node_id_of(&c.issuer)))
+            })
+        });
+        let Some(target) = target else {
+            self.engine.hold(Held::App(
+                reply,
+                Response::Err("this node has no issuer to register push notifications with".into()),
+            ));
+            return;
+        };
+        let hosts = self.peer_hosts(target);
+        if hosts.is_empty() {
+            self.engine.hold(Held::App(
+                reply,
+                Response::Err("no reachable address for push server".into()),
+            ));
+            return;
+        }
+        self.push_dialer.send(target, hosts, req, reply);
+    }
+
+    /// Handle an inbound `msg-push/1` request on the event loop.
+    #[cfg(feature = "push")]
+    pub(super) fn on_push_req(
+        &mut self,
+        requester: NodeId,
+        admitted: &crate::quic::Admitted,
+        req: crate::push::PushReq,
+    ) -> crate::push::PushReply {
+        use crate::push::{PushErrorCode, PushReply, PushReq};
+
+        let Some(push) = self.push.as_mut() else {
+            return PushReply::err(
+                PushErrorCode::Disabled,
+                "push notifications require mailbox to be enabled on this server",
+            );
+        };
+        let revoked = &self.engine.state.node.net_revoked;
+        if revoked.contains_key(&requester)
+            || admitted.chain.iter().any(|id| revoked.contains_key(id))
+        {
+            return PushReply::err(PushErrorCode::NotAuthorized, "requester is revoked");
+        }
+        if !push.take_reg_token(requester, now_us()) {
+            return PushReply::err(
+                PushErrorCode::RateLimited,
+                "too many push registration updates; try again later",
+            );
+        }
+        if let Err(e) = req.validate() {
+            return PushReply::err(PushErrorCode::Malformed, format!("{e:#}"));
+        }
+        match req {
+            PushReq::Register {
+                push_url,
+                auth_token,
+                tags,
+            } => {
+                let tags = match crate::push::dedup_tags(&tags) {
+                    Ok(t) => t,
+                    Err(e) => return PushReply::err(PushErrorCode::Malformed, format!("{e:#}")),
+                };
+                let now_s = (crate::clock::wall_us() / SEC) as i64;
+                let url_db = push_url.clone();
+                let tok_db = auth_token.clone();
+                let tags_db = tags.clone();
+                if let Err(e) = self.engine.sync(move |s| {
+                    s.step(|t| t.put_push_endpoint(&requester, &url_db, &tok_db, &tags_db, now_s))
+                }) {
+                    warn!("push register persist failed for {requester:?}: {e:#}");
+                    return PushReply::err(
+                        PushErrorCode::Disabled,
+                        "failed to persist push registration",
+                    );
+                }
+                if let Some(push) = self.push.as_mut() {
+                    push.register(requester, push_url, auth_token, tags);
+                }
+                PushReply::Ok
+            }
+            PushReq::Unregister => {
+                if let Err(e) = self.engine.sync(move |s| {
+                    s.step(|t| {
+                        t.delete_push_endpoint(&requester)?;
+                        Ok(())
+                    })
+                }) {
+                    warn!("push unregister persist failed for {requester:?}: {e:#}");
+                    return PushReply::err(
+                        PushErrorCode::Disabled,
+                        "failed to remove push registration",
+                    );
+                }
+                if let Some(push) = self.push.as_mut() {
+                    push.unregister(requester);
+                }
+                PushReply::Ok
+            }
         }
     }
 

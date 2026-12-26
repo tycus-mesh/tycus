@@ -366,6 +366,7 @@ fn invitation_authority_follows_credential_flags() {
     assert_eq!(Token::decode(&t).unwrap().flags, 1);
     n.join(&n.dir("r"), &t).line();
     refused(&n, "r", &["--may-add"], "only the origination node may set");
+    refused(&n, "r", &["--gateway"], "only the origination node may set");
     // carol, through the network admin (a chain of two), may not invite.
     let t = n.cli(&["invite", &n.dir("r")]).line();
     n.join(&n.dir("carol"), &t).line();
@@ -677,4 +678,107 @@ fn expired_invitations_are_pruned_while_keeping_retry_window_and_serial_floor() 
     assert_eq!(invites.len(), 1);
     assert_eq!(invites[0].serial, 5);
     assert_eq!(store.invite_serial_floor().unwrap(), 5);
+}
+
+/// `node invite --gateway` (and `--may-add --gateway`) authorizes depth-1
+/// gateway announces: a node configured with `public` before enrollment starts
+/// cleanly without announcing it, then announces immediately upon joining with
+/// a `--gateway` token so peers discover and dial it. A `MAY_GATEWAY`-only node
+/// may not invite; a `MAY_ADD | MAY_GATEWAY` node may both invite standard
+/// nodes and act as a gateway.
+#[test]
+fn gateway_invite_flag_authorizes_gateway_announces_end_to_end() {
+    use mesh_core::cred::{MAY_ADD, MAY_GATEWAY};
+
+    let mut n = Net::new();
+    n.init("alice", true);
+    for x in ["gw", "ag", "bob", "carol"] {
+        n.init(x, false);
+    }
+    for (name, svc) in [("gw", "gwsvc"), ("ag", "agsvc")] {
+        let conf = n.nodes[name].dir.join("node.conf");
+        let listen = node::config::NodeConfig::load(&conf)
+            .unwrap()
+            .primary()
+            .listen;
+        let mut text = std::fs::read_to_string(&conf).unwrap();
+        text += &format!("public {listen}\nservice {svc}\n");
+        std::fs::write(&conf, text).unwrap();
+    }
+    for x in ["alice", "gw", "ag", "bob", "carol"] {
+        n.start(x);
+    }
+
+    // bob joins as a standard leaf node.
+    let t_bob = n.cli(&["invite", &n.dir("alice")]).line();
+    n.join(&n.dir("bob"), &t_bob).line();
+    n.wait_up("bob", "alice");
+
+    // gw joins with --gateway: starts announcing its public address immediately,
+    // so bob discovers and dials it directly as a gateway.
+    let t_gw = n.cli(&["invite", &n.dir("alice"), "--gateway"]).line();
+    assert_eq!(Token::decode(&t_gw).unwrap().flags, MAY_GATEWAY);
+    n.join(&n.dir("gw"), &t_gw).line();
+    n.wait_up("gw", "alice");
+    n.wait_up("bob", "gw");
+
+    // gw lacks MAY_ADD, so it cannot invite.
+    let o = n.cli(&["invite", &n.dir("gw")]);
+    assert!(
+        !o.ok
+            && o.stderr
+                .contains("only the origination node or a network admin"),
+        "{}",
+        o.stderr
+    );
+
+    // ag joins with --may-add --gateway: acts as both a gateway and a network admin.
+    let t_ag = n
+        .cli(&["invite", &n.dir("alice"), "--may-add", "--gateway"])
+        .line();
+    assert_eq!(Token::decode(&t_ag).unwrap().flags, MAY_ADD | MAY_GATEWAY);
+    n.join(&n.dir("ag"), &t_ag).line();
+    n.wait_up("ag", "alice");
+    n.wait_up("bob", "ag");
+
+    // ag can invite standard node carol (flags = 0), but not with --gateway.
+    let o = n.cli(&["invite", &n.dir("ag"), "--gateway"]);
+    assert!(
+        !o.ok && o.stderr.contains("only the origination node may set"),
+        "{}",
+        o.stderr
+    );
+    let t_carol = n.cli(&["invite", &n.dir("ag")]).line();
+    assert_eq!(Token::decode(&t_carol).unwrap().flags, 0);
+    n.join(&n.dir("carol"), &t_carol).line();
+    n.wait_up("carol", "ag");
+
+    // Re-enrolling `ag` as a MAY_ADD-only admin (dropping MAY_GATEWAY) stops
+    // it from announcing `public` and lets it dial `gw` as a gateway even
+    // though `public` stays in its config for invitation tokens.
+    let t_ag_admin = n.cli(&["invite", &n.dir("alice"), "--may-add"]).line();
+    n.join(&n.dir("ag"), &t_ag_admin).line();
+    n.wait_up("ag", "gw");
+
+    // A node with a DNS `public` name that fits without a gateway credential
+    // (31 chars) is refused on `--gateway` enrollment before committing to SQLite.
+    n.init("longdns", false);
+    let conf = n.nodes["longdns"].dir.join("node.conf");
+    let mut text = std::fs::read_to_string(&conf).unwrap();
+    text += &format!("public {}.example:4433\n", "a".repeat(23));
+    std::fs::write(&conf, text).unwrap();
+    n.start("longdns");
+    let t_long = n.cli(&["invite", &n.dir("alice"), "--gateway"]).line();
+    let o = n.join(&n.dir("longdns"), &t_long);
+    assert!(
+        !o.ok && o.stderr.contains("above 233"),
+        "expected size refusal, got: {}",
+        o.stderr
+    );
+    n.kill("longdns");
+    let store = node::store::Store::open(&n.nodes["longdns"].dir.join("node.db")).unwrap();
+    assert!(
+        store.network().unwrap().is_none(),
+        "oversized gateway enrollment must not commit network to SQLite"
+    );
 }

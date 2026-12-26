@@ -145,6 +145,12 @@ final networkKindProvider = StreamProvider<NetworkKind>((ref) async* {
   yield* c.onChanged();
 });
 
+/// Bounded FIFO queue for automatic photo/voice downloads (4 concurrent slots,
+/// leaving headroom within `MAX_TRANSFERS_PER_APP = 8` for manual actions).
+final autoDownloadQueueProvider = Provider<AutoDownloadQueue>(
+  (_) => AutoDownloadQueue(),
+);
+
 /// Transfer progress/status of the attachment in a specific history message.
 final attachmentStatusProvider = FutureProvider.autoDispose
     .family<MediaTransfer, AttachmentMessage>((ref, key) {

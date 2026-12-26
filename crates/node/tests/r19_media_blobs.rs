@@ -119,11 +119,7 @@ fn mailbox_blobs_end_to_end_revocation_isolation_and_restart() {
     // Enable mailbox + mailbox_blobs ONLY on mb (not alice).
     let mb_conf = c.nodes[c.idx("mb")].dir.join("node.conf");
     let mut conf_text = std::fs::read_to_string(&mb_conf).unwrap();
-    conf_text.push_str("mailbox 67108864\nmailbox_blobs 524288\n");
-    conf_text.push_str(&format!(
-        "mailbox_allow {}\n",
-        node::config::hex(&c.tag().0)
-    ));
+    conf_text.push_str("mailbox 8388608\nmailbox_blobs 524288\n");
     std::fs::write(&mb_conf, &conf_text).unwrap();
 
     c.start("alice");
@@ -203,6 +199,7 @@ fn mailbox_blobs_end_to_end_revocation_isolation_and_restart() {
             &got,
             &key,
             tag,
+            meta.format,
             &blob_id,
             meta.plaintext_size,
             ciphertext_size
@@ -357,7 +354,7 @@ fn app_blob_rpcs_put_get_resume_failover_cancel_and_chat_attachment() {
     for mb in ["mb1", "mb2"] {
         let conf = c.nodes[c.idx(mb)].dir.join("node.conf");
         let mut text = std::fs::read_to_string(&conf).unwrap();
-        text.push_str("mailbox 67108864\nmailbox_blobs 524288\n");
+        text.push_str("mailbox 8388608\nmailbox_blobs 524288\n");
         std::fs::write(&conf, &text).unwrap();
     }
     for name in ["mb1", "mb2", "alice", "bob"] {
@@ -409,15 +406,6 @@ fn app_blob_rpcs_put_get_resume_failover_cancel_and_chat_attachment() {
     let tag = alice_chat
         .create("photos", vec![mb1_id, mb2_id], &mut a)
         .unwrap();
-    for mb in ["mb1", "mb2"] {
-        c.kill(mb);
-        c.configure(
-            mb,
-            &format!("mailbox_allow {}\n", node::config::hex(&tag.0)),
-        );
-        c.start(mb);
-    }
-    c.wait_links(Duration::from_secs(15));
     let offer = alice_chat.offer(tag, 600).unwrap();
     bob_chat.accept(&offer, &mut b).unwrap();
     wait_until("bob joined and both mailboxes serve group", || {
@@ -465,6 +453,7 @@ fn app_blob_rpcs_put_get_resume_failover_cancel_and_chat_attachment() {
 
     // 4. Alice publishes `Plain::Attachment`; Bob receives it, fetches via `BlobGet`, decrypts.
     let desc1 = AttachmentDescriptor {
+        format: meta1.format,
         media_kind: MediaKind::Photo,
         mime: "image/webp".into(),
         blob_id: meta1.blob_id,
@@ -504,6 +493,7 @@ fn app_blob_rpcs_put_get_resume_failover_cancel_and_chat_attachment() {
         &std::fs::read(&bob_enc1).unwrap(),
         &desc1.key,
         tag,
+        desc1.format,
         &desc1.blob_id,
         desc1.plaintext_size,
         desc1.ciphertext_size,
@@ -523,6 +513,7 @@ fn app_blob_rpcs_put_get_resume_failover_cancel_and_chat_attachment() {
         &std::fs::read(&bob_resume_enc).unwrap(),
         &desc1.key,
         tag,
+        desc1.format,
         &desc1.blob_id,
         desc1.plaintext_size,
         desc1.ciphertext_size,
@@ -558,6 +549,7 @@ fn app_blob_rpcs_put_get_resume_failover_cancel_and_chat_attachment() {
         &std::fs::read(&bob_enc2).unwrap(),
         &key2,
         tag,
+        meta2.format,
         &meta2.blob_id,
         meta2.plaintext_size,
         meta2.ciphertext_size,
@@ -565,33 +557,313 @@ fn app_blob_rpcs_put_get_resume_failover_cancel_and_chat_attachment() {
     .unwrap();
     assert_eq!(got2, plain2);
 
-    // 7. Concurrency cap (4 per app) and `BlobCancel`.
-    // Kill both mailboxes so QUIC handshakes stay in-flight long enough to fill all 4 slots.
+    // 7. Concurrency cap (8 per app) and `BlobCancel`.
+    // Kill both mailboxes so QUIC handshakes stay in-flight long enough to fill all 8 slots.
     c.kill("mb1");
     c.kill("mb2");
     let mut ids = Vec::new();
-    for i in 0..4u8 {
+    for i in 0..8u8 {
         let id = [0xC0 + i; 32];
         let p = tmp.path().join(format!("slot_{i}.enc"));
         b.blob_get(tag, id, &p).unwrap();
         ids.push(id);
     }
-    let fifth = [0xCF; 32];
-    let p5 = tmp.path().join("slot_5.enc");
-    let err = b.blob_get(tag, fifth, &p5).unwrap_err();
+    let ninth = [0xCF; 32];
+    let p9 = tmp.path().join("slot_9.enc");
+    let err = b.blob_get(tag, ninth, &p9).unwrap_err();
     assert!(
         format!("{err:#}").contains("too many concurrent blob transfers"),
         "expected concurrency cap error, got: {err:#}"
     );
 
-    // Cancel slot 0 -> state becomes Cancelled and frees a slot for `fifth`.
+    // Cancel slot 0 -> state becomes Cancelled and frees a slot for `ninth`.
     b.blob_cancel(tag, ids[0]).unwrap();
     assert_eq!(
         b.blob_status(tag, ids[0]).unwrap().state,
         BlobTransferState::Cancelled
     );
-    b.blob_get(tag, fifth, &p5).unwrap();
-    for id in ids.into_iter().skip(1).chain([fifth]) {
+    b.blob_get(tag, ninth, &p9).unwrap();
+    for id in ids.into_iter().skip(1).chain([ninth]) {
         b.blob_cancel(tag, id).unwrap();
     }
+}
+
+/// Revoking a group's admin from the network (`RevokeNode`) deletes the group's
+/// stored media blobs and message log on the mailbox and frees its 8 MiB slot
+/// for another enrolled member (spec/mailbox.md §3, spec/media.md §5).
+#[test]
+fn network_revocation_deletes_admin_group_blobs_and_frees_slot() {
+    use node::chat::Chat;
+
+    let mut c = Cluster::new_with(
+        common::NODE_BIN,
+        &["home", "alice", "bob"],
+        &[("home", "alice"), ("home", "bob")],
+        "cachedref",
+        "refresh 5\n",
+    );
+    let home_conf = c.nodes[c.idx("home")].dir.join("node.conf");
+    let mut text = std::fs::read_to_string(&home_conf).unwrap();
+    text.push_str(&format!(
+        "mailbox {}\nmailbox_blobs 524288\n",
+        node::config::MAILBOX_GROUP_BYTES
+    ));
+    std::fs::write(&home_conf, text).unwrap();
+
+    c.start_all();
+    c.wait_links(Duration::from_secs(15));
+    c.wait_routes(Duration::from_secs(15));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home_id = c.nodes[c.idx("home")].id;
+    let alice_id = c.nodes[c.idx("alice")].id;
+    let alice_key = NodeKey::load_or_create(&c.nodes[c.idx("alice")].dir.join("node.key")).unwrap();
+    let bob_key = NodeKey::load_or_create(&c.nodes[c.idx("bob")].dir.join("node.key")).unwrap();
+    let mut alice_chat = Chat::open(&c.nodes[c.idx("alice")].dir, alice_key).unwrap();
+    let mut bob_chat = Chat::open(&c.nodes[c.idx("bob")].dir, bob_key).unwrap();
+    let mut a = c.client("alice");
+    let mut b = c.client("bob");
+
+    // Alice creates a group backed by `home` (occupying the sole 8 MiB slot) and
+    // uploads an encrypted media blob.
+    let tag_a = alice_chat
+        .create("alice-media", vec![home_id], &mut a)
+        .unwrap();
+    wait_until("home serving alice-media", || {
+        rows(&c, "home", "mailbox_groups") == 1
+    });
+    let plain = vec![0x42u8; 32_768];
+    let enc_path = tmp.path().join("alice_blob.enc");
+    let key = generate_key();
+    let (ct, meta) = encrypt_bytes(&plain, &key, tag_a).unwrap();
+    std::fs::write(&enc_path, &ct).unwrap();
+    a.blob_put(tag_a, meta.blob_id, &enc_path).unwrap();
+    wait_blob_done(&mut a, tag_a, meta.blob_id);
+
+    let group_blob_dir = c.nodes[c.idx("home")]
+        .dir
+        .join("blobs")
+        .join(node::config::hex(&tag_a.0));
+    let blob_file = group_blob_dir.join(node::config::hex(&meta.blob_id));
+    assert!(blob_file.is_file(), "uploaded blob must exist on disk");
+
+    // Bob's group is refused as full while Alice holds the slot.
+    let tag_b = bob_chat.create("bob-media", vec![home_id], &mut b).unwrap();
+    wait_until("bob rolled back full mailbox", || {
+        bob_chat.sync(&mut b).unwrap();
+        bob_chat
+            .status()
+            .unwrap()
+            .into_iter()
+            .any(|s| s.tag == tag_b && s.mailboxes.is_empty())
+    });
+    assert_eq!(rows(&c, "home", "mailbox_groups"), 1);
+
+    // Origination (`home`) revokes Alice: `home` drops Alice's group, deletes
+    // its message log AND deletes its blob directory from disk.
+    c.client("home").revoke_node(alice_id).unwrap();
+    wait_until("home reclaimed alice's group and deleted blobs", || {
+        rows(&c, "home", "mailbox_groups") == 0
+            && rows(&c, "home", "mailbox_log") == 0
+            && !group_blob_dir.exists()
+    });
+    assert!(!blob_file.exists());
+
+    // Bob can now claim the freed 8 MiB slot on `home`!
+    bob_chat
+        .set_group_mailboxes(tag_b, vec![home_id], &mut b)
+        .unwrap();
+    wait_until("home admitted bob into freed slot", || {
+        rows(&c, "home", "mailbox_groups") == 1
+    });
+
+    // Startup reconciliation: upload a blob for Bob's group, persist a network
+    // revocation for Bob while `home` is offline, and confirm `home` drops
+    // Bob's group and deletes its blob directory on restart.
+    let bob_enc = tmp.path().join("bob_blob.enc");
+    let bob_blob_key = generate_key();
+    let (bob_ct, bob_meta) = encrypt_bytes(&plain, &bob_blob_key, tag_b).unwrap();
+    std::fs::write(&bob_enc, &bob_ct).unwrap();
+    b.blob_put(tag_b, bob_meta.blob_id, &bob_enc).unwrap();
+    wait_blob_done(&mut b, tag_b, bob_meta.blob_id);
+    let bob_blob_dir = c.nodes[c.idx("home")]
+        .dir
+        .join("blobs")
+        .join(node::config::hex(&tag_b.0));
+    assert!(
+        bob_blob_dir
+            .join(node::config::hex(&bob_meta.blob_id))
+            .is_file()
+    );
+
+    c.kill("home");
+    let home_key = NodeKey::load_or_create(&c.nodes[c.idx("home")].dir.join("node.key")).unwrap();
+    let bob_id = c.nodes[c.idx("bob")].id;
+    let rev = mesh_core::msg::NetRevocation::issue(&node::crypto::KeySigner(&home_key), bob_id);
+    let mut store = node::store::Store::open(&c.nodes[c.idx("home")].dir.join("node.db")).unwrap();
+    store
+        .step(|t| t.put_net_revoked(&bob_id.0, &rev.encode()))
+        .unwrap();
+    drop(store);
+
+    c.start("home");
+    wait_until("home reconciled revoked bob on startup", || {
+        rows(&c, "home", "mailbox_groups") == 0
+            && rows(&c, "home", "mailbox_log") == 0
+            && !bob_blob_dir.exists()
+    });
+}
+
+/// End-to-end verification across real `node` binaries that 4 concurrent
+/// `BlobPut`s and 4 concurrent `BlobGet`s each reuse a single pooled
+/// `msg-blob/1` connection per client, and recover cleanly after mailbox
+/// restart.
+#[test]
+fn concurrent_blob_transfers_pool_connection_and_recover_after_restart() {
+    let mut c = Cluster::new_with(
+        common::NODE_BIN,
+        &["alice", "mb", "bob"],
+        &[("mb", "alice"), ("mb", "bob"), ("bob", "alice")],
+        "cachedref",
+        "refresh 5\n",
+    );
+    let mb_conf = c.nodes[c.idx("mb")].dir.join("node.conf");
+    let mut text = std::fs::read_to_string(&mb_conf).unwrap();
+    text.push_str(&format!(
+        "mailbox {}\nmailbox_blobs 2097152\n",
+        node::config::MAILBOX_GROUP_BYTES
+    ));
+    std::fs::write(&mb_conf, &text).unwrap();
+
+    c.start_with_env("mb", &[("NODE_LOG", "1")]);
+    c.start("alice");
+    c.start("bob");
+    wait_until("all links up", || {
+        status(&c, "alice").is_up("mb")
+            && status(&c, "bob").is_up("mb")
+            && status(&c, "alice").is_up("bob")
+    });
+    c.wait_routes(Duration::from_secs(10));
+
+    let tag = c.tag();
+    let alice_id = c.nodes[c.idx("alice")].id;
+    let mb_id = c.nodes[c.idx("mb")].id;
+    let mut a = c.client("alice");
+    let mut b = c.client("bob");
+    a.subscribe(
+        tag,
+        vec![alice_id],
+        Some(c.cap("alice", Right::Subscribe, 1)),
+        vec![mb_id],
+    )
+    .unwrap();
+    a.grant_publish(c.cap("alice", Right::Publish, 1)).unwrap();
+    b.subscribe(
+        tag,
+        vec![alice_id],
+        Some(c.cap("bob", Right::Subscribe, 1)),
+        vec![mb_id],
+    )
+    .unwrap();
+    a.send_to(
+        mb_id,
+        join_payload(tag, &[alice_id], &c.cap("mb", Right::Subscribe, 1)),
+        None,
+    )
+    .unwrap();
+    wait_until("mb serving group", || rows(&c, "mb", "mailbox_groups") == 1);
+
+    let mb_log_path = c.nodes[c.idx("mb")].dir.join("node.log");
+    let check_log = std::env::var_os("NODE_TEST_LOG").is_none();
+    let admitted_count = || -> usize {
+        std::fs::read_to_string(&mb_log_path)
+            .unwrap()
+            .matches("admitted ")
+            .count()
+    };
+    let before_puts = check_log.then(admitted_count);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut blobs = Vec::new();
+    for i in 0..4u8 {
+        let plain: Vec<u8> = (0..32_000usize)
+            .map(|j| ((j.wrapping_mul(17).wrapping_add(usize::from(i))) & 0xff) as u8)
+            .collect();
+        let key = generate_key();
+        let (ct, meta) = encrypt_bytes(&plain, &key, tag).unwrap();
+        let put_path = tmp.path().join(format!("pool_put_{i}.enc"));
+        std::fs::write(&put_path, &ct).unwrap();
+        blobs.push((plain, key, meta, put_path));
+    }
+
+    // Fire 4 concurrent BlobPut transfers from Alice to mb.
+    for (_, _, meta, put_path) in &blobs {
+        a.blob_put(tag, meta.blob_id, put_path).unwrap();
+    }
+    for (_, _, meta, _) in &blobs {
+        let st = wait_blob_done(&mut a, tag, meta.blob_id);
+        assert_eq!(st.bytes_done, meta.ciphertext_size);
+    }
+    let after_puts = check_log.then(admitted_count);
+    if let (Some(b0), Some(b1)) = (before_puts, after_puts) {
+        assert_eq!(
+            b1 - b0,
+            1,
+            "4 concurrent BlobPut transfers must coalesce into 1 QUIC admission on mb"
+        );
+    }
+
+    // Fire 4 concurrent BlobGet transfers from Bob to mb.
+    let mut get_paths = Vec::new();
+    for (i, (_, _, meta, _)) in blobs.iter().enumerate() {
+        let get_path = tmp.path().join(format!("pool_get_{i}.enc"));
+        b.blob_get(tag, meta.blob_id, &get_path).unwrap();
+        get_paths.push(get_path);
+    }
+    for ((plain, key, meta, _), get_path) in blobs.iter().zip(&get_paths) {
+        let st = wait_blob_done(&mut b, tag, meta.blob_id);
+        assert_eq!(st.bytes_done, meta.ciphertext_size);
+        let got = decrypt_bytes(
+            &std::fs::read(get_path).unwrap(),
+            key,
+            tag,
+            meta.format,
+            &meta.blob_id,
+            meta.plaintext_size,
+            meta.ciphertext_size,
+        )
+        .unwrap();
+        assert_eq!(&got, plain);
+    }
+    let after_gets = check_log.then(admitted_count);
+    if let (Some(b1), Some(b2)) = (after_puts, after_gets) {
+        assert_eq!(
+            b2 - b1,
+            1,
+            "4 concurrent BlobGet transfers must coalesce into 1 QUIC admission on mb"
+        );
+    }
+
+    // Restart mb; pooled connections on Alice and Bob must recover cleanly on fresh dials.
+    c.kill("mb");
+    c.start_with_env("mb", &[("NODE_LOG", "1")]);
+    wait_until("mb links back up", || {
+        status(&c, "alice").is_up("mb") && status(&c, "bob").is_up("mb")
+    });
+    let after_restart_path = tmp.path().join("after_restart.enc");
+    b.blob_get(tag, blobs[0].2.blob_id, &after_restart_path)
+        .unwrap();
+    let st = wait_blob_done(&mut b, tag, blobs[0].2.blob_id);
+    assert_eq!(st.bytes_done, blobs[0].2.ciphertext_size);
+    let got = decrypt_bytes(
+        &std::fs::read(&after_restart_path).unwrap(),
+        &blobs[0].1,
+        tag,
+        blobs[0].2.format,
+        &blobs[0].2.blob_id,
+        blobs[0].2.plaintext_size,
+        blobs[0].2.ciphertext_size,
+    )
+    .unwrap();
+    assert_eq!(got, blobs[0].0);
 }

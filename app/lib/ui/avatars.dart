@@ -1,9 +1,8 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
 
 import '../facade.dart';
 import 'common.dart';
+import 'emoji.dart';
 import 'theme.dart';
 
 /// A light/dark container + foreground colour pair for avatars.
@@ -136,11 +135,21 @@ const List<({String label, List<EmojiChoice> items})> _emojiCategories = [
     label: 'Faces & People',
     items: [
       (emoji: '😀', keywords: 'smile happy grin'),
+      (emoji: '😂', keywords: 'laugh lol joy tears funny'),
+      (emoji: '🤣', keywords: 'rofl laugh funny hilarious'),
+      (emoji: '😮', keywords: 'wow surprised shocked gasp'),
+      (emoji: '😢', keywords: 'sad cry tear'),
+      (emoji: '😡', keywords: 'angry mad rage'),
+      (emoji: '🤔', keywords: 'think hmm wonder question'),
       (emoji: '😎', keywords: 'cool sunglasses'),
       (emoji: '🥳', keywords: 'party celebrate birthday'),
+      (emoji: '🫡', keywords: 'salute respect roger copy'),
       (emoji: '🤝', keywords: 'handshake team deal'),
       (emoji: '👋', keywords: 'wave hello hi'),
-      (emoji: '👍', keywords: 'thumbs up ok good'),
+      (emoji: '👍', keywords: 'thumbs up ok good yes'),
+      (emoji: '👎', keywords: 'thumbs down no bad'),
+      (emoji: '🙏', keywords: 'thanks please pray appreciate'),
+      (emoji: '👏', keywords: 'clap applause bravo'),
       (emoji: '🙌', keywords: 'hands celebrate hooray'),
       (emoji: '💪', keywords: 'strong muscle gym'),
       (emoji: '🧠', keywords: 'brain smart think'),
@@ -183,6 +192,10 @@ const List<({String label, List<EmojiChoice> items})> _emojiCategories = [
       (emoji: '❤️', keywords: 'heart love red'),
       (emoji: '💚', keywords: 'green heart love'),
       (emoji: '💙', keywords: 'blue heart love'),
+      (emoji: '🎉', keywords: 'party tada celebrate congrats'),
+      (emoji: '💯', keywords: 'hundred perfect agree'),
+      (emoji: '✅', keywords: 'check yes done ok'),
+      (emoji: '❌', keywords: 'cross no cancel wrong'),
       (emoji: '🎯', keywords: 'target goal bullseye'),
       (emoji: '🚩', keywords: 'flag marker waypoint'),
       (emoji: '📍', keywords: 'pin location place'),
@@ -197,18 +210,13 @@ const List<({String label, List<EmojiChoice> items})> _emojiCategories = [
   ),
 ];
 
-/// Whether [raw] is a valid single custom emoji/symbol for the wire format
-/// (1 grapheme, non-ASCII, <= 32 UTF-8 bytes, no whitespace/control chars).
-bool _isCustomEmoji(String raw) {
-  final t = raw.trim();
-  if (t.isEmpty) return false;
-  if (t.characters.length != 1) return false;
-  if (RegExp(r'[\x00-\x1F\x7F-\x9F\s]').hasMatch(t)) return false;
-  if (utf8.encode(t).length > 32) return false;
-  // Exclude plain ASCII letters/digits so starting to type a search word like
-  // "a" doesn't show "Use a" as an emoji suggestion.
-  return t.runes.any((r) => r > 0x7F);
-}
+/// All built-in emoji choices across every category (exposed for tests).
+Iterable<EmojiChoice> get builtInEmojiChoices =>
+    _emojiCategories.expand((c) => c.items);
+
+/// Whether [raw] is a valid single custom emoji for the wire format
+/// (1 emoji grapheme, `<= 32` UTF-8 bytes, no whitespace/control chars).
+bool _isCustomEmoji(String raw) => isValidSingleEmoji(raw);
 
 /// A single member's circular avatar, deterministically coloured by [id].
 class MemberAvatar extends StatelessWidget {
@@ -393,7 +401,7 @@ Widget _customCircle({
 }) {
   Widget child;
   if (avatar.emoji case final e? when e.isNotEmpty) {
-    child = Text(e, style: TextStyle(fontSize: radius * 0.95));
+    child = CenteredEmoji(e, size: radius * 0.95);
   } else if (groupIconData(avatar.icon) case final icon?) {
     child = Icon(icon, size: radius * 1.05, color: colors.fg);
   } else if (fallbackInitial != null) {
@@ -414,21 +422,34 @@ Widget _customCircle({
 }
 
 /// Opens a searchable emoji picker sheet. Returns the selected emoji, `''`
-/// when cleared back to default initial, or `null` when dismissed.
+/// when cleared (if [clearLabel] is non-null and [currentEmoji] is non-empty),
+/// or `null` when dismissed.
 Future<String?> showEmojiPickerSheet(
   BuildContext context, {
   String? currentEmoji,
+  String title = 'Choose emoji',
+  String? clearLabel = 'Use letter',
 }) => showModalBottomSheet<String>(
   context: context,
   isScrollControlled: true,
   useSafeArea: true,
-  builder: (_) => _EmojiPickerSheet(currentEmoji: currentEmoji),
+  builder: (_) => _EmojiPickerSheet(
+    currentEmoji: currentEmoji,
+    title: title,
+    clearLabel: clearLabel,
+  ),
 );
 
 class _EmojiPickerSheet extends StatefulWidget {
-  const _EmojiPickerSheet({this.currentEmoji});
+  const _EmojiPickerSheet({
+    this.currentEmoji,
+    required this.title,
+    this.clearLabel,
+  });
 
   final String? currentEmoji;
+  final String title;
+  final String? clearLabel;
 
   @override
   State<_EmojiPickerSheet> createState() => _EmojiPickerSheetState();
@@ -484,15 +505,15 @@ class _EmojiPickerSheetState extends State<_EmojiPickerSheet> {
               children: [
                 Expanded(
                   child: Text(
-                    'Choose emoji',
+                    widget.title,
                     style: theme.textTheme.titleMedium,
                   ),
                 ),
-                if (hasExisting)
+                if (hasExisting && widget.clearLabel != null)
                   TextButton(
                     key: const Key('clear emoji'),
                     onPressed: () => Navigator.of(context).pop(''),
-                    child: const Text('Use letter'),
+                    child: Text(widget.clearLabel!),
                   ),
               ],
             ),
@@ -550,10 +571,7 @@ class _EmojiPickerSheetState extends State<_EmojiPickerSheet> {
                   ListTile(
                     key: const Key('use custom emoji'),
                     contentPadding: EdgeInsets.zero,
-                    leading: Text(
-                      customEmoji,
-                      style: const TextStyle(fontSize: 28),
-                    ),
+                    leading: CenteredEmoji(customEmoji, size: 24),
                     title: Text('Use $customEmoji'),
                     onTap: () => Navigator.of(context).pop(customEmoji),
                   ),
@@ -596,10 +614,7 @@ class _EmojiPickerSheetState extends State<_EmojiPickerSheet> {
                             width: 44,
                             height: 44,
                             child: Center(
-                              child: Text(
-                                item.emoji,
-                                style: const TextStyle(fontSize: 26),
-                              ),
+                              child: CenteredEmoji(item.emoji, size: 26),
                             ),
                           ),
                         ),
@@ -746,10 +761,7 @@ class _GroupMetaDialogState extends State<_GroupMetaDialog> {
                             backgroundColor: previewColors.bg,
                             foregroundColor: previewColors.fg,
                             child: _emoji.isNotEmpty
-                                ? Text(
-                                    _emoji,
-                                    style: const TextStyle(fontSize: 34),
-                                  )
+                                ? CenteredEmoji(_emoji, size: 34)
                                 : trimmedName.isNotEmpty
                                 ? Text(
                                     avatarInitial(trimmedName),

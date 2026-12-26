@@ -1591,6 +1591,7 @@ mod tests {
 
     fn test_descriptor() -> AttachmentDescriptor {
         AttachmentDescriptor {
+            format: node::chat::ATTACHMENT_FORMAT_V1,
             media_kind: node::chat::MediaKind::Audio,
             mime: "audio/ogg".to_owned(),
             blob_id: [2; 32],

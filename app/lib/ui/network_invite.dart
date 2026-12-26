@@ -16,6 +16,7 @@ const inviteTtlOptions = <(int, String)>[
   (600, '10 min'),
   (3600, '1 hour'),
   (86400, '24 hours'),
+  (604800, '7 days'),
 ];
 
 /// Human-readable expiry phrase for an invite TTL in seconds.
@@ -23,8 +24,40 @@ String inviteTtlPhrase(int ttlS) => switch (ttlS) {
   600 => '10 minutes',
   3600 => '1 hour',
   86400 => '24 hours',
+  604800 => '7 days',
   _ => '${ttlS ~/ 60} minutes',
 };
+
+/// Compact wrapping selector for [inviteTtlOptions] that stays readable on
+/// narrow mobile viewports and elevated accessibility text scales.
+class InviteTtlPicker extends StatelessWidget {
+  const InviteTtlPicker({
+    super.key,
+    required this.selected,
+    required this.onChanged,
+  });
+
+  final int selected;
+  final ValueChanged<int> onChanged;
+
+  @override
+  Widget build(BuildContext context) => Wrap(
+    spacing: Space.s,
+    runSpacing: Space.s,
+    children: [
+      for (final (secs, label) in inviteTtlOptions)
+        ChoiceChip(
+          label: Text(label),
+          selected: selected == secs,
+          showCheckmark: false,
+          onSelected: (isSelected) {
+            if (!isSelected || secs == selected) return;
+            onChanged(secs);
+          },
+        ),
+    ],
+  );
+}
 
 /// Share subject for network-only invitations.
 const networkInviteShareSubject = 'Join my Tycus network';
@@ -139,28 +172,20 @@ class _NetworkInviteScreenState extends ConsumerState<NetworkInviteScreen> {
         children: [
           Text('Expires in', style: theme.textTheme.labelLarge),
           const SizedBox(height: Space.s),
-          SegmentedButton<int>(
+          InviteTtlPicker(
             key: const Key('network invite ttl'),
-            segments: [
-              for (final (secs, label) in inviteTtlOptions)
-                ButtonSegment<int>(value: secs, label: Text(label)),
-            ],
-            selected: {_ttlS},
-            showSelectedIcon: false,
-            onSelectionChanged: (sel) {
-              final next = sel.first;
-              if (next == _ttlS) return;
-              setState(() {
-                _ttlS = next;
-                _clear();
-              });
-            },
+            selected: _ttlS,
+            onChanged: (next) => setState(() {
+              _ttlS = next;
+              _clear();
+            }),
           ),
           if (eligible.isNotEmpty) ...[
             const SizedBox(height: Space.l),
             DropdownButtonFormField<String?>(
               key: const Key('network invite conv picker'),
               initialValue: selectedConv,
+              isExpanded: true,
               decoration: const InputDecoration(
                 labelText: 'Also invite to conversation',
                 border: OutlineInputBorder(),
@@ -168,7 +193,7 @@ class _NetworkInviteScreenState extends ConsumerState<NetworkInviteScreen> {
               items: [
                 const DropdownMenuItem<String?>(
                   value: null,
-                  child: Text('Network only'),
+                  child: Text('Network only', overflow: TextOverflow.ellipsis),
                 ),
                 for (final c in eligible)
                   DropdownMenuItem<String?>(

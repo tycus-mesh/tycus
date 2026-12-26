@@ -4,11 +4,12 @@
 //! inbox per application: `Next` returns its oldest unacknowledged message
 //! and keeps returning it until `Ack`.
 
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use mesh_core::msg::{Capability, Right};
 use mesh_core::{GroupTag, Metrics, MsgId, NodeId};
 use std::collections::BTreeMap;
@@ -128,9 +129,9 @@ pub enum Request {
         rows: bool,
     },
     /// Issue a network invitation whose credential carries `flags`
-    /// (`mesh_core::cred::MAY_ADD`). Only the origination node or a
-    /// network admin may invite, and only the origination node may set
-    /// flags.
+    /// (`mesh_core::cred::MAY_ADD` and/or `mesh_core::cred::MAY_GATEWAY`).
+    /// Only the origination node or a network admin may invite, and only
+    /// the origination node may set flags.
     Invite {
         flags: u8,
         ttl_s: u32,
@@ -199,6 +200,19 @@ pub enum Request {
     SetMailboxes {
         tag: GroupTag,
         mailboxes: Vec<NodeId>,
+    },
+    /// Register or update this device's wake-up push endpoint on `peer`
+    /// (`None` = this node's issuer) over `msg-push/1`.
+    PushRegister {
+        peer: Option<NodeId>,
+        push_url: String,
+        auth_token: SecretString,
+        tags: Vec<GroupTag>,
+    },
+    /// Remove this device's wake-up push endpoint on `peer`
+    /// (`None` = this node's issuer) over `msg-push/1`.
+    PushUnregister {
+        peer: Option<NodeId>,
     },
 }
 
@@ -464,6 +478,10 @@ pub struct RadioStats {
     /// its device missing or lost (spec/link.md, Stopping and starting an
     /// interface).
     pub boot: Option<u16>,
+    /// Its active 2-byte radio address on the medium (explicitly configured or
+    /// ephemeral random chosen on fresh start).
+    #[serde(default)]
+    pub addr: Option<u16>,
     /// The neighbors it has a binding up for.
     pub neighbors: Vec<NodeId>,
     /// Each other node heard using this interface's own address on its
@@ -493,6 +511,7 @@ impl From<radio_link::Stats> for RadioStats {
     fn from(s: radio_link::Stats) -> Self {
         Self {
             boot: None,
+            addr: None,
             neighbors: Vec::new(),
             collisions: Vec::new(),
             last_error: None,
@@ -645,6 +664,35 @@ impl Drop for SecretBytes {
     }
 }
 
+/// Sensitive UTF-8 secret carried over the local application IPC socket
+/// (for example `Request::PushRegister::auth_token`), zeroized on drop and
+/// redacted in `Debug`.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(s: String) -> Self {
+        Self(s)
+    }
+
+    pub fn into_string(mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[REDACTED; {} bytes]", self.0.len())
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Response {
     Ok,
@@ -660,13 +708,25 @@ pub enum Response {
     NodeSnapshot(SecretBytes),
 }
 
-pub fn write_frame(w: &mut impl std::io::Write, v: &impl Serialize) -> Result<()> {
+/// Default blocking read timeout for external `app.sock` connections.
+const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn encode_frame(v: &impl Serialize) -> Result<Zeroizing<Vec<u8>>> {
     let b = Zeroizing::new(postcard::to_stdvec(v)?);
     ensure!(b.len() <= MAX_FRAME, "frame too large");
+    Ok(b)
+}
+
+fn write_encoded_frame(w: &mut impl std::io::Write, b: &[u8]) -> Result<()> {
     w.write_all(&(b.len() as u32).to_be_bytes())?;
-    w.write_all(&b)?;
+    w.write_all(b)?;
     w.flush()?;
     Ok(())
+}
+
+pub fn write_frame(w: &mut impl std::io::Write, v: &impl Serialize) -> Result<()> {
+    let b = encode_frame(v)?;
+    write_encoded_frame(w, &b)
 }
 
 pub fn read_frame<T: for<'de> Deserialize<'de>>(r: &mut impl std::io::Read) -> Result<T> {
@@ -681,7 +741,7 @@ pub fn read_frame<T: for<'de> Deserialize<'de>>(r: &mut impl std::io::Read) -> R
 
 /// Blocking client for the local application API, as one application.
 pub struct Client {
-    stream: UnixStream,
+    stream: Option<UnixStream>,
 }
 
 impl Client {
@@ -690,16 +750,36 @@ impl Client {
         check_app_name(app)?;
         let stream =
             UnixStream::connect(path).with_context(|| format!("connecting {}", path.display()))?;
+        stream.set_read_timeout(Some(SOCKET_READ_TIMEOUT))?;
         Self::from_stream(stream, app)
     }
 
     /// Name application `app` on an already connected stream, such as one
-    /// end of an in-process socket pair (spec/app.md §7).
+    /// end of an in-process socket pair (spec/app.md §7). Preserves the
+    /// stream's existing timeouts; callers that want a read timeout can set
+    /// one on `stream` or via [`Client::set_read_timeout`].
     pub fn from_stream(mut stream: UnixStream, app: &str) -> Result<Self> {
         check_app_name(app)?;
-        stream.set_read_timeout(Some(Duration::from_secs(120)))?;
         write_frame(&mut stream, &app)?;
-        Ok(Self { stream })
+        Ok(Self {
+            stream: Some(stream),
+        })
+    }
+
+    /// Override the blocking read timeout for subsequent IPC calls on this client.
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+        let stream = self
+            .stream
+            .as_ref()
+            .ok_or_else(|| anyhow!("app client connection closed"))?;
+        stream.set_read_timeout(timeout)?;
+        Ok(())
+    }
+
+    /// Whether this client's stream has been closed after a transport or
+    /// framing error.
+    pub fn is_closed(&self) -> bool {
+        self.stream.is_none()
     }
 
     /// Wait until the socket accepts connections.
@@ -715,8 +795,25 @@ impl Client {
     }
 
     pub fn call(&mut self, req: &Request) -> Result<Response> {
-        write_frame(&mut self.stream, req)?;
-        let r: Response = read_frame(&mut self.stream)?;
+        ensure!(self.stream.is_some(), "app client connection closed");
+        // Serialize and size-check before touching the stream so a local
+        // encoding or size error never perturbs request/response framing.
+        let frame = encode_frame(req)?;
+        let r: Response = {
+            let stream = self.stream.as_mut().expect("checked above");
+            match write_encoded_frame(stream, &frame).and_then(|()| read_frame(stream)) {
+                Ok(r) => r,
+                Err(e) => {
+                    // Any I/O or framing error (such as a read timeout) leaves
+                    // request/response framing ambiguous; close the stream so a
+                    // delayed reply can never be misread by a subsequent call.
+                    if let Some(s) = self.stream.take() {
+                        let _ = s.shutdown(Shutdown::Both);
+                    }
+                    return Err(e);
+                }
+            }
+        };
         if let Response::Err(e) = &r {
             // The app protocol carries the core refusal as text. A daemon
             // that rolled back its step prefixes the cause with this context.
@@ -939,6 +1036,30 @@ impl Client {
         self.call(&Request::ResumeDelegatedEnroll).map(|_| ())
     }
 
+    /// Register or update this device's wake-up push endpoint on `peer`
+    /// (`None` = this node's issuer) over `msg-push/1`.
+    pub fn push_register(
+        &mut self,
+        peer: Option<NodeId>,
+        push_url: String,
+        auth_token: String,
+        tags: Vec<GroupTag>,
+    ) -> Result<()> {
+        self.call(&Request::PushRegister {
+            peer,
+            push_url,
+            auth_token: SecretString::new(auth_token),
+            tags,
+        })
+        .map(|_| ())
+    }
+
+    /// Remove this device's wake-up push endpoint on `peer`
+    /// (`None` = this node's issuer) over `msg-push/1`.
+    pub fn push_unregister(&mut self, peer: Option<NodeId>) -> Result<()> {
+        self.call(&Request::PushUnregister { peer }).map(|_| ())
+    }
+
     pub fn peers(&mut self) -> Result<Vec<PeerInfo>> {
         match self.call(&Request::Peers)? {
             Response::Peers(p) => Ok(p),
@@ -1009,5 +1130,124 @@ mod tests {
         // Truncated blobs fail cleanly.
         assert!(DeliveryMeta::decode(&[0x01]).is_err());
         assert!(DeliveryMeta::decode(&[0x01, 0x02, 0x00]).is_err());
+    }
+
+    #[test]
+    fn from_stream_leaves_read_timeout_unset_while_connect_sets_default() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let client = Client::from_stream(ours, "chat").unwrap();
+        assert_eq!(
+            client.stream.as_ref().unwrap().read_timeout().unwrap(),
+            None
+        );
+        assert_eq!(read_frame::<String>(&mut theirs).unwrap(), "chat");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            assert_eq!(read_frame::<String>(&mut s).unwrap(), "cli");
+        });
+        let ext = Client::connect(&path, "cli").unwrap();
+        assert_eq!(
+            ext.stream.as_ref().unwrap().read_timeout().unwrap(),
+            Some(SOCKET_READ_TIMEOUT)
+        );
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn call_closes_stream_on_read_timeout_preventing_desync() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let (timed_out_tx, timed_out_rx) = std::sync::mpsc::channel();
+        let srv = std::thread::spawn(move || {
+            assert_eq!(read_frame::<String>(&mut theirs).unwrap(), "chat");
+            let req: Request = read_frame(&mut theirs).unwrap();
+            assert!(matches!(req, Request::Peers));
+            // Simulate a delayed reply arriving after the client's read timed out
+            // (e.g., XNU SO_RCVTIMEO expiring while an iOS app was suspended).
+            timed_out_rx.recv().unwrap();
+            let delayed = Response::Peers(vec![PeerInfo {
+                name: "tycus-gw".into(),
+                node_id: NodeId([0xc5; 16]),
+                up: false,
+            }]);
+            // Either the delayed write fails with BrokenPipe/ECONNRESET or the
+            // next read sees EOF because the client shut down its end.
+            if write_frame(&mut theirs, &delayed).is_ok() {
+                assert!(read_frame::<Request>(&mut theirs).is_err());
+            }
+        });
+
+        let mut client = Client::from_stream(ours, "chat").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let err = client.peers().unwrap_err();
+        let io_err = err
+            .downcast_ref::<std::io::Error>()
+            .expect("timeout surfaces as io::Error");
+        assert!(
+            matches!(
+                io_err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "unexpected error kind: {io_err:?}"
+        );
+        assert!(client.is_closed());
+        timed_out_tx.send(()).unwrap();
+        srv.join().unwrap();
+
+        // A subsequent call must fail closed rather than reading the stale
+        // `Response::Peers` frame.
+        let next_err = client.status().unwrap_err();
+        assert!(
+            next_err.to_string().contains("closed"),
+            "expected closed error, got: {next_err:#}"
+        );
+        assert!(client.set_read_timeout(None).is_err());
+    }
+
+    #[test]
+    fn call_keeps_stream_open_on_response_err_and_oversized_request() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let srv = std::thread::spawn(move || {
+            assert_eq!(read_frame::<String>(&mut theirs).unwrap(), "chat");
+            let r1: Request = read_frame(&mut theirs).unwrap();
+            assert!(matches!(r1, Request::Peers));
+            write_frame(&mut theirs, &Response::Err("temporary failure".into())).unwrap();
+
+            let r2: Request = read_frame(&mut theirs).unwrap();
+            assert!(matches!(r2, Request::Peers));
+            write_frame(
+                &mut theirs,
+                &Response::Peers(vec![PeerInfo {
+                    name: "tycus-gw".into(),
+                    node_id: NodeId([0xaa; 16]),
+                    up: true,
+                }]),
+            )
+            .unwrap();
+        });
+
+        let mut client = Client::from_stream(ours, "chat").unwrap();
+        let err = client.peers().unwrap_err();
+        assert!(err.to_string().contains("temporary failure"), "{err:#}");
+        assert!(!client.is_closed());
+
+        // Oversized request fails locally before touching the socket.
+        let big = client
+            .send(GroupTag([0; 16]), vec![0u8; MAX_FRAME + 1])
+            .unwrap_err();
+        assert!(big.to_string().contains("frame too large"), "{big:#}");
+        assert!(!client.is_closed());
+
+        // Stream remains synchronized for subsequent calls.
+        let peers = client.peers().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].name, "tycus-gw");
+        assert!(peers[0].up);
+        srv.join().unwrap();
     }
 }

@@ -28,16 +28,61 @@ String mailboxLabel(String mb, {required List<Peer> peers, String? issuer}) {
 bool _hasNamedLabel(String mb, {required List<Peer> peers, String? issuer}) =>
     peerName(mb, peers) != null || (issuer != null && issuer == mb);
 
+/// Whether [mb] is currently known to be unreachable based on direct peer links
+/// and node status (e.g. device is offline, issuer has no route, or direct peer
+/// link is down). Remote multi-hop mailboxes not listed in [peers] while links
+/// are up return `false` so they show as pending confirmation rather than
+/// falsely unreachable.
+bool isMailboxUnreachable(
+  String mb, {
+  required List<Peer> peers,
+  Status? status,
+}) {
+  if (status != null && status.linksUp.isEmpty) {
+    return true;
+  }
+  if (peers.any((p) => p.id == mb && p.up)) {
+    return false;
+  }
+  if (status != null && status.issuer == mb) {
+    return status.issuerRoute == null;
+  }
+  return peers.any((p) => p.id == mb);
+}
+
+/// Formats removed full-refused mailbox labels for inline notices.
+String fullRefusedNames(
+  List<String> mailboxes, {
+  required List<Peer> peers,
+  String? issuer,
+}) => mailboxes
+    .map((mb) => mailboxLabel(mb, peers: peers, issuer: issuer))
+    .join(', ');
+
 /// Concise one-line summary for the Mailboxes row in `MembersScreen`.
 String mailboxSummary(
   List<String> mailboxes, {
   required List<Peer> peers,
   String? issuer,
+  List<String> unconfirmed = const [],
+  List<String> fullRefused = const [],
 }) {
-  if (mailboxes.isEmpty) return 'None (off-grid only)';
-  final primary = mailboxLabel(mailboxes.first, peers: peers, issuer: issuer);
-  if (mailboxes.length == 1) return '1 mailbox · $primary';
-  return '${mailboxes.length} mailboxes · $primary +${mailboxes.length - 1} more';
+  final String base;
+  if (mailboxes.isEmpty) {
+    base = 'None (off-grid only)';
+  } else {
+    final primary = mailboxLabel(mailboxes.first, peers: peers, issuer: issuer);
+    base = mailboxes.length == 1
+        ? '1 mailbox · $primary'
+        : '${mailboxes.length} mailboxes · $primary +${mailboxes.length - 1} more';
+  }
+  if (fullRefused.isNotEmpty) {
+    return '$base · full server removed';
+  }
+  if (unconfirmed.isNotEmpty) {
+    return '$base · pending confirmation';
+  }
+  return base;
 }
 
 /// Validates a candidate mailbox node ID before submitting to `setGroupMailboxes`.
@@ -93,7 +138,8 @@ class GroupMailboxesScreen extends ConsumerWidget {
     final conv = convsAsync.value?.where((c) => c.id == id).firstOrNull;
     final peers = ref.watch(peersProvider).value ?? const <Peer>[];
     final me = meAsync.value;
-    final issuer = ref.watch(statusProvider.select((s) => s.value?.issuer));
+    final status = ref.watch(statusProvider).value;
+    final issuer = status?.issuer;
     final f = ref.read(facadeProvider);
 
     if (conv == null || me == null) {
@@ -203,6 +249,65 @@ class GroupMailboxesScreen extends ConsumerWidget {
       appBar: AppBar(title: const Text('Mailboxes')),
       body: ListView(
         children: [
+          if (canEdit && conv.fullRefusedMailboxes.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                Space.l,
+                Space.m,
+                Space.l,
+                Space.xs,
+              ),
+              child: Container(
+                key: const Key('mailbox full notice'),
+                padding: const EdgeInsets.all(Space.m),
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.errorContainer,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(
+                          Icons.warning_amber_rounded,
+                          size: 20,
+                          color: theme.colorScheme.onErrorContainer,
+                        ),
+                        const SizedBox(width: Space.s),
+                        Expanded(
+                          child: Text(
+                            conv.fullRefusedMailboxes.length == 1
+                                ? '${fullRefusedNames(conv.fullRefusedMailboxes, peers: peers, issuer: issuer)} was full and removed from this chat'
+                                : '${fullRefusedNames(conv.fullRefusedMailboxes, peers: peers, issuer: issuer)} were full and removed from this chat',
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: theme.colorScheme.onErrorContainer,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: Space.xs),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton(
+                        key: const Key('dismiss mailbox full notice'),
+                        style: TextButton.styleFrom(
+                          foregroundColor: theme.colorScheme.onErrorContainer,
+                        ),
+                        onPressed: () => busy(
+                          context,
+                          'Dismissing',
+                          () => f.dismissMailboxFullNotices(id),
+                        ),
+                        child: const Text('Dismiss'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           if (conv.mailboxes.isEmpty)
             Padding(
               padding: const EdgeInsets.all(Space.l),
@@ -272,6 +377,10 @@ class GroupMailboxesScreen extends ConsumerWidget {
                     issuer: issuer,
                   );
                   final isPrimary = i == 0;
+                  final isUnconfirmed = conv.unconfirmedMailboxes.contains(mb);
+                  final isUnreachable =
+                      isUnconfirmed &&
+                      isMailboxUnreachable(mb, peers: peers, status: status);
                   final subtitleWidgets = <Widget>[
                     if (isPrimary)
                       Container(
@@ -290,6 +399,43 @@ class GroupMailboxesScreen extends ConsumerWidget {
                           ),
                         ),
                       ),
+                    if (canEdit)
+                      Container(
+                        key: ValueKey('mailbox status $mb'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: !isUnconfirmed
+                              ? theme.colorScheme.tertiaryContainer
+                              : isUnreachable
+                              ? theme.colorScheme.errorContainer
+                              : theme.colorScheme.secondaryContainer,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          !isUnconfirmed
+                              ? 'Confirmed'
+                              : isUnreachable
+                              ? 'Unreachable'
+                              : 'Pending confirmation',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: !isUnconfirmed
+                                ? theme.colorScheme.onTertiaryContainer
+                                : isUnreachable
+                                ? theme.colorScheme.onErrorContainer
+                                : theme.colorScheme.onSecondaryContainer,
+                          ),
+                        ),
+                      ),
+                    if (canEdit && isUnconfirmed && !isUnreachable)
+                      Text(
+                        'Retrying automatically',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
                     if (hasName)
                       Text(
                         shortId(mb),
@@ -297,7 +443,7 @@ class GroupMailboxesScreen extends ConsumerWidget {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       )
-                    else if (!isPrimary)
+                    else if (!isPrimary && !canEdit)
                       Text(
                         'Tap to copy node ID',
                         style: theme.textTheme.bodySmall?.copyWith(
@@ -419,7 +565,7 @@ class GroupMailboxesScreen extends ConsumerWidget {
                 subtitle: Text(
                   conv.mailboxes.isEmpty
                       ? 'Re-broadcast the empty mailbox list to members.'
-                      : 'Re-send join requests after server approval and '
+                      : 'Re-send join requests to mailboxes and '
                             're-broadcast this list to members.',
                 ),
                 onTap: () async {
@@ -430,22 +576,18 @@ class GroupMailboxesScreen extends ConsumerWidget {
                   );
                   if (ok && context.mounted) {
                     ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Mailbox sync sent')),
+                      SnackBar(
+                        content: Text(
+                          conv.mailboxes.isEmpty
+                              ? 'Mailbox sync sent'
+                              : 'Retry queued — waiting for mailbox confirmation',
+                        ),
+                      ),
                     );
                   }
                 },
               ),
             const Divider(),
-            ListTile(
-              key: const Key('mailbox screen group tag'),
-              title: const Text('Group tag for home server approval'),
-              subtitle: SelectableText(id, style: monoStyle(context)),
-              trailing: IconButton(
-                tooltip: 'Copy group tag',
-                icon: const Icon(Icons.copy),
-                onPressed: () => copyText(context, id, 'Group tag'),
-              ),
-            ),
             Padding(
               padding: const EdgeInsets.fromLTRB(
                 Space.l,
@@ -630,14 +772,6 @@ class _AddMailboxDialogState extends State<_AddMailboxDialog> {
                 if (_error != null) setState(() => _error = null);
               },
               onSubmitted: (_) => _submit(),
-            ),
-            const SizedBox(height: Space.s),
-            Text(
-              'The mailbox operator must approve this conversation’s group tag '
-              'before it will start storing messages.',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
             ),
           ],
         ),

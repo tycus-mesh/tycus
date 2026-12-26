@@ -28,6 +28,7 @@ Message _msg(String id, String text, {bool mine = false, String? delivery}) =>
       atS: _noon,
       delivery: delivery,
       originTag: 'c1',
+      reactions: const [],
     );
 
 Widget _harness(

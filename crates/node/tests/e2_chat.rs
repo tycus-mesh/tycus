@@ -182,7 +182,7 @@ fn cli_pcs_rotate_and_mailbox_catchup_between_real_daemons() {
     for x in ["alice", "mbox", "bob", "carol"] {
         n.configure(x, "ttl 3\nslack 0.3\n");
     }
-    n.configure("mbox", "mailbox 67108864\n");
+    n.configure("mbox", "mailbox 8388608\n");
     for x in ["alice", "mbox", "bob", "carol"] {
         n.start(x);
     }
@@ -202,7 +202,6 @@ fn cli_pcs_rotate_and_mailbox_catchup_between_real_daemons() {
             &n.id("mbox"),
         ])
         .line();
-    n.approve_mailbox_group("mbox", &tag, "alice");
 
     let t_bob = n.cli(&["invite", &a, "--chat", &tag]).line();
     n.join(&b, &t_bob).line();

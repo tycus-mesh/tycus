@@ -366,6 +366,17 @@ impl<T: Transport> Daemon<T> {
         if !outcome.commits() {
             self.roll_back(true)?;
             self.answer(answer, outcome, false);
+            #[cfg(feature = "push")]
+            if outcome == IngressOutcome::Deferred(Defer::NoRoute)
+                && let Some(m) = &decoded
+                && m.kind == Kind::Data
+                && let Dest::Node(dest) = m.dest
+                && dest != self.engine.state.node.id
+                && m.src != dest
+                && !matches!(m.payload.first(), Some(0x10..=0x1F))
+            {
+                self.notify_push_unicast(dest);
+            }
             if outcome == IngressOutcome::Rejected(Refusal::Revoked) && proved.is_some() {
                 // A join refused as revoked is answered with the record
                 // that covers it (spec/net.md, Subscribe), in a step of
@@ -373,6 +384,17 @@ impl<T: Transport> Daemon<T> {
                 self.step(None, |n, env| n.answer_revoked_join(env, peer, &bytes))?;
             }
             return Ok(());
+        }
+        #[cfg(feature = "push")]
+        if outcome == IngressOutcome::Accepted
+            && let Some(m) = &decoded
+            && m.kind == Kind::Data
+            && let Dest::Node(dest) = m.dest
+            && dest != self.engine.state.node.id
+            && m.src != dest
+            && !matches!(m.payload.first(), Some(0x10..=0x1F))
+        {
+            fx.push_unicast.push(dest);
         }
         // A failed commit is fatal: no reply, so the sender retries with
         // the restarted node.

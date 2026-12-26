@@ -37,9 +37,10 @@ use rusqlite::{OptionalExtension as _, params};
 use crate::app::{AppDelivery, Client, DeliveryMeta, Sent};
 use crate::failpoint;
 pub use envelope::{
-    AttachmentDescriptor, GroupAvatar, GroupMailboxes, GroupMeta, GroupType,
-    MIGRATE_REASON_ADMIN_HANDOFF, MIGRATE_REASON_ADMIN_LOST, MIGRATE_REASON_BACKUP_RESTORE,
-    MediaKind,
+    ATTACHMENT_FORMAT_V1, ATTACHMENT_FORMAT_V2, AttachmentDescriptor, GroupAvatar, GroupMailboxes,
+    GroupMeta, GroupType, MAX_REACTION_EMOJI_BYTES, MIGRATE_REASON_ADMIN_HANDOFF,
+    MIGRATE_REASON_ADMIN_LOST, MIGRATE_REASON_BACKUP_RESTORE, MediaKind, ReactionPayload,
+    validate_reaction_emoji,
 };
 use envelope::{Body, Envelope, Offer, Plain};
 use identity::{ChatIdentity, MlsSigner, credential, leaf_node_id};
@@ -131,12 +132,32 @@ const MAX_JOINED_EPOCH: u64 = (i64::MAX as u64) - MAX_EPOCHS_AHEAD - 1;
 const MAX_RETRY_PENDING_ITERS: usize = MAX_PENDING * 2 + 16;
 const PENDING_MAX_AGE_S: u32 = 3600;
 /// MLS keeps this many past epochs' secrets (late messages after a commit).
-const MAX_PAST_EPOCHS: usize = 4;
+const MAX_PAST_EPOCHS: usize = 16;
+/// RFC 9420 §6.3.1 `PrivateMessage` padding block size (bytes; spec/mls.md §1, §4).
+///
+/// OpenMLS zero-pads `PrivateMessageContent + 16 B AEAD tag` to a multiple of
+/// `MLS_PADDING_SIZE`. At 104 bytes:
+/// - `Ack` (9 B plaintext), short `Name` (1–8 B), and short `Text` (0–12 B) all
+///   produce identical 104-byte ciphertexts (140 B `App` envelope for epochs
+///   < 128, 141 B for epochs 128..16,383), fitting in one 233-byte LoRa frame
+///   under `net` v5 `CompactRef` (92 B header);
+/// - `MAX_TEXT_BYTES` (16,000 B) stays well within `MAX_GROUP_PAYLOAD` (16,338 B);
+/// - classic and post-quantum `UpdateProposal`s stay within their limits.
+pub const MLS_PADDING_SIZE: usize = 104;
 /// Out-of-order application messages tolerated per sender (a long
 /// partition delivers replayed messages late, from several nodes).
 const OUT_OF_ORDER: u32 = 64;
 /// Attempts at a `Text` before it is "not delivered" (spec/mls.md §4).
 pub const MAX_ATTEMPTS: u32 = 3;
+/// Bounded backoff intervals (seconds) for periodic `Join` retries to active
+/// unconfirmed mailboxes on open admin conversations: 1m → 5m → 15m → 1h
+/// (spec/mls.md §5).
+const MAILBOX_JOIN_BACKOFF_S: &[u32] = &[60, 300, 900, 3600];
+/// Shortened retry delay (seconds) applied to pending outgoing messages with
+/// retries remaining when a mailbox confirms serving via `JoinAck`, so
+/// messages that raced with `Join` + `Subscribe` retry promptly instead of
+/// waiting out `msg_ttl_s` (spec/mls.md §5).
+const JOIN_ACK_FAST_RETRY_S: u32 = 2;
 /// Maximum UTF-8 byte length of a `Text` body (spec/mls.md §4): leaves
 /// headroom for MLS encryption, envelope framing, and epoch varint growth on
 /// retries within [`crate::daemon::MAX_GROUP_PAYLOAD`] (16,338 bytes).
@@ -165,7 +186,8 @@ const OOB_TREE_EXPORTER_LABEL: &str = "tycus-ratchet-tree-v1";
 /// `tree_chunks` per joining group.
 const MAX_STAGED_TREE_HASHES: usize = 2;
 use crate::daemon::mailbox::{
-    FULL, JOIN, JOIN_REFUSED, JOIN_REFUSED_LEN, REFUSED, REFUSED_LEN, STORED, STORED_LEN,
+    FULL, JOIN, JOIN_ACK, JOIN_ACK_LEN, JOIN_REFUSED, JOIN_REFUSED_LEN, REFUSED, REFUSED_LEN,
+    STORED, STORED_LEN,
 };
 
 /// Trim and validate a device display name (spec/mls.md §4): 1 to 32 bytes
@@ -219,6 +241,22 @@ fn parse_join_refused(del: &AppDelivery) -> Option<(GroupTag, Option<u32>)> {
         }
         _ => None,
     }
+}
+
+/// Parse a mailbox's `JoinAck` carrying `cap_version` (spec/mailbox.md §2, §3).
+fn parse_join_ack(del: &AppDelivery) -> Option<(GroupTag, u32)> {
+    if del.group.is_some() {
+        return None;
+    }
+    if del.payload.first() != Some(&JOIN_ACK) || del.payload.len() != JOIN_ACK_LEN {
+        return None;
+    }
+    let ver = u32::from_be_bytes(del.payload[17..21].try_into().ok()?);
+    if ver == 0 {
+        return None;
+    }
+    let tag = GroupTag(del.payload[1..17].try_into().ok()?);
+    Some((tag, ver))
 }
 
 /// What the chat layer needs from the node daemon (its control socket).
@@ -312,14 +350,18 @@ impl Daemon for Client {
 
 /// A durable step for the daemon, executed after its transaction commits.
 impl Action {
-    fn queue_mailbox_refresh(tx: &rusqlite::Connection, tag: GroupTag, dest: NodeId) -> Result<()> {
+    fn queue_mailbox_refresh(
+        tx: &rusqlite::Connection,
+        tag: GroupTag,
+        dest: NodeId,
+    ) -> Result<bool> {
         let action = Self::RefreshMailbox { tag, dest }.encode()?;
-        tx.execute(
+        let n = tx.execute(
             "INSERT INTO actions (op_id, body) SELECT ?1, ?2
              WHERE NOT EXISTS (SELECT 1 FROM actions WHERE body = ?2)",
             params![&random::<16>()[..], action],
         )?;
-        Ok(())
+        Ok(n > 0)
     }
 
     /// Actions keep their order within a stream: a conversation's group
@@ -466,6 +508,15 @@ impl std::fmt::Display for TooFarAhead {
 
 impl std::error::Error for TooFarAhead {}
 
+/// An active emoji reaction attached to a chat message (spec/mls.md §4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reaction {
+    pub from: NodeId,
+    pub emoji: String,
+    /// When this node stored it, in Unix seconds by its own clock.
+    pub at: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Line {
     pub src: NodeId,
@@ -485,6 +536,8 @@ pub struct Line {
     /// Others' messages: how the delivery reached this node (live hop info or
     /// mailbox), when recorded.
     pub meta: Option<DeliveryMeta>,
+    /// Active emoji reactions on this message, ordered chronologically by receipt.
+    pub reactions: Vec<Reaction>,
 }
 
 /// Where a `Text` this node sent stands (spec/mls.md §4, delivery.md §5).
@@ -534,6 +587,13 @@ pub struct ConvStatus {
     pub admin: NodeId,
     pub mailboxes: Vec<NodeId>,
     pub mailboxes_version: u32,
+    /// Active listed mailboxes that have not yet confirmed serving via `JoinAck`
+    /// or `Stored` since their current addition (admin only on open
+    /// conversations; empty otherwise).
+    pub unconfirmed_mailboxes: Vec<NodeId>,
+    /// Mailboxes removed after refusing `Join` as full until dismissed or
+    /// re-added (admin only on open conversations; empty otherwise).
+    pub full_refused_mailboxes: Vec<NodeId>,
     pub epoch: u64,
     pub roster: Vec<NodeId>,
     /// Latest message/attachment timestamp (Unix seconds) sent by each member
@@ -617,12 +677,21 @@ pub struct RestoreSummary {
     pub member_rejoins: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MailboxJoinRetry {
+    next_at: u32,
+    attempts: usize,
+}
+
 pub struct Chat<I: ChatIdentity> {
     conn: rusqlite::Connection,
     id: I,
     /// `conn`'s change count when its write-ahead log was last emptied.
     wal_truncated_at: Option<u64>,
     _lock: std::fs::File,
+    /// In-memory periodic `Join` backoff state for active unconfirmed mailboxes
+    /// on open admin conversations.
+    mailbox_join_retries: BTreeMap<(GroupTag, NodeId), MailboxJoinRetry>,
     /// Data directory (used for ephemeral encrypted scratch files during live backup).
     #[cfg(all(feature = "backup", feature = "at-rest"))]
     dir: std::path::PathBuf,
@@ -710,6 +779,7 @@ fn line(
             delivery: state.as_deref().map(Delivery::parse).transpose()?,
             attempts,
             meta,
+            reactions: Vec::new(),
         },
     ))
 }
@@ -914,8 +984,71 @@ fn join_config() -> MlsGroupJoinConfig {
     MlsGroupJoinConfig::builder()
         .use_ratchet_tree_extension(true)
         .max_past_epochs(MAX_PAST_EPOCHS)
+        .padding_size(MLS_PADDING_SIZE)
         .sender_ratchet_configuration(SenderRatchetConfiguration::new(OUT_OF_ORDER, 1000))
         .build()
+}
+
+fn build_mls_group<I: ChatIdentity>(
+    tag: GroupTag,
+    group_type: GroupType,
+    provider: &Provider<'_>,
+    id: &I,
+) -> Result<MlsGroup> {
+    Ok(MlsGroup::builder()
+        .with_group_id(GroupId::from_slice(&tag.0))
+        .ciphersuite(group_type.suite())
+        .with_capabilities(leaf_capabilities(group_type.suite()))
+        .use_ratchet_tree_extension(true)
+        .max_past_epochs(MAX_PAST_EPOCHS)
+        .padding_size(MLS_PADDING_SIZE)
+        .sender_ratchet_configuration(SenderRatchetConfiguration::new(OUT_OF_ORDER, 1000))
+        .build(provider, &MlsSigner(id), credential(id))?)
+}
+
+/// Upgrade any persisted active OpenMLS groups created by older builds (where
+/// `padding_size` defaulted to `0`) to [`MLS_PADDING_SIZE`]. Performs zero
+/// writes when all active groups already use [`MLS_PADDING_SIZE`].
+fn upgrade_group_padding(conn: &mut rusqlite::Connection) -> Result<()> {
+    let tags: Vec<GroupTag> = {
+        let mut st = conn.prepare("SELECT tag FROM conversations WHERE closed = 0")?;
+        let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row?;
+            if let Ok(arr) = <[u8; 16]>::try_from(raw.as_slice()) {
+                out.push(GroupTag(arr));
+            }
+        }
+        out
+    };
+    let mut needs_upgrade = Vec::new();
+    {
+        let provider = Provider::new(conn);
+        for tag in tags {
+            let gid = GroupId::from_slice(&tag.0);
+            if let Some(group) = MlsGroup::load(provider.storage(), &gid)?
+                && group.configuration().padding_size() != MLS_PADDING_SIZE
+            {
+                needs_upgrade.push(gid);
+            }
+        }
+    }
+    if needs_upgrade.is_empty() {
+        return Ok(());
+    }
+    let cfg = join_config();
+    let tx = conn.transaction()?;
+    {
+        let provider = Provider::new(&tx);
+        for gid in needs_upgrade {
+            if let Some(mut group) = MlsGroup::load(provider.storage(), &gid)? {
+                group.set_configuration(provider.storage(), &cfg)?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn oob_tree_context(tag: GroupTag, epoch: u64, tree_hash: &[u8; 32]) -> [u8; 56] {
@@ -1310,12 +1443,14 @@ impl<I: ChatIdentity> Chat<I> {
                 dir.display()
             );
         }
-        let conn = store::open_with_key(&dir.join("chat.db"), db_key)?;
+        let mut conn = store::open_with_key(&dir.join("chat.db"), db_key)?;
+        upgrade_group_padding(&mut conn)?;
         Ok(Self {
             conn,
             id,
             wal_truncated_at: None,
             _lock: lock,
+            mailbox_join_retries: BTreeMap::new(),
             #[cfg(all(feature = "backup", feature = "at-rest"))]
             dir: dir.to_path_buf(),
             #[cfg(all(feature = "backup", feature = "at-rest"))]
@@ -1577,14 +1712,7 @@ impl<I: ChatIdentity> Chat<I> {
         let tx = self.conn.transaction()?;
         let joined_epoch = {
             let provider = Provider::new(&tx);
-            MlsGroup::builder()
-                .with_group_id(GroupId::from_slice(&tag.0))
-                .ciphersuite(group_type.suite())
-                .with_capabilities(leaf_capabilities(group_type.suite()))
-                .use_ratchet_tree_extension(true)
-                .max_past_epochs(MAX_PAST_EPOCHS)
-                .sender_ratchet_configuration(SenderRatchetConfiguration::new(OUT_OF_ORDER, 1000))
-                .build(&provider, &MlsSigner(&self.id), credential(&self.id))?
+            build_mls_group(tag, group_type, &provider, &self.id)?
                 .epoch()
                 .as_u64()
         };
@@ -1622,10 +1750,14 @@ impl<I: ChatIdentity> Chat<I> {
             },
         )?;
         Self::push(&tx, &Action::GrantPublish { cap: publ })?;
-        for dest in mailboxes {
+        for &dest in &mailboxes {
             Self::push(&tx, &Action::RefreshMailbox { tag, dest })?;
         }
         tx.commit()?;
+        let now = now_s();
+        for mb in mailboxes {
+            self.reset_mailbox_join_retry(tag, mb, now);
+        }
         self.drain(d)?;
         Ok(tag)
     }
@@ -1745,7 +1877,7 @@ impl<I: ChatIdentity> Chat<I> {
             store::upsert_active_mailbox(&tx, tag, mb, ver)?;
         }
         for &(mb, _) in &removed {
-            store::mark_mailbox_removed(&tx, tag, mb)?;
+            store::mark_mailbox_removed(&tx, tag, mb, false)?;
         }
         store::set_group_mailboxes(&tx, tag, &mailboxes, new_version)?;
         store::clear_cached_welcomes(&tx, tag)?;
@@ -1764,7 +1896,7 @@ impl<I: ChatIdentity> Chat<I> {
         if has_others {
             Self::push_group_mailboxes(&tx, &self.id, tag)?;
         }
-        for (mb, cap_ver) in removed {
+        for &(mb, cap_ver) in &removed {
             Self::push(
                 &tx,
                 &Action::Revoke {
@@ -1777,6 +1909,13 @@ impl<I: ChatIdentity> Chat<I> {
             )?;
         }
         tx.commit()?;
+        let now = now_s();
+        for mb in added {
+            self.reset_mailbox_join_retry(tag, mb, now);
+        }
+        for (mb, _) in removed {
+            self.mailbox_join_retries.remove(&(tag, mb));
+        }
         self.drain(d)?;
         Ok(())
     }
@@ -1796,12 +1935,32 @@ impl<I: ChatIdentity> Chat<I> {
         );
         ensure!(!conv.closed, "conversation closed");
         let tx = self.conn.transaction()?;
+        let unconfirmed = store::unconfirmed_mailboxes(&tx, tag, &conv.mailboxes)?;
         for &dest in &conv.mailboxes {
             Action::queue_mailbox_refresh(&tx, tag, dest)?;
         }
         Self::push_group_mailboxes(&tx, &self.id, tag)?;
         tx.commit()?;
+        let now = now_s();
+        for mb in unconfirmed {
+            self.reset_mailbox_join_retry(tag, mb, now);
+        }
         self.drain(d)?;
+        Ok(())
+    }
+
+    /// Clear any full-mailbox refusal notices for `tag` (admin only).
+    pub fn dismiss_mailbox_full_notices(&mut self, tag: GroupTag) -> Result<()> {
+        let conv =
+            store::conversation(&self.conn, tag)?.ok_or_else(|| anyhow!("no such conversation"))?;
+        ensure!(
+            conv.admin == self.id.node_id(),
+            "only the admin can dismiss mailbox notices"
+        );
+        let tx = self.conn.transaction()?;
+        store::clear_mailbox_full_notices(&tx, tag)?;
+        tx.commit()?;
+        self.truncate_wal()?;
         Ok(())
     }
 
@@ -2140,14 +2299,7 @@ impl<I: ChatIdentity> Chat<I> {
         let tx = self.conn.transaction()?;
         let joined_epoch = {
             let provider = Provider::new(&tx);
-            MlsGroup::builder()
-                .with_group_id(GroupId::from_slice(&new_tag.0))
-                .ciphersuite(group_type.suite())
-                .with_capabilities(leaf_capabilities(group_type.suite()))
-                .use_ratchet_tree_extension(true)
-                .max_past_epochs(MAX_PAST_EPOCHS)
-                .sender_ratchet_configuration(SenderRatchetConfiguration::new(OUT_OF_ORDER, 1000))
-                .build(&provider, &MlsSigner(&self.id), credential(&self.id))?
+            build_mls_group(new_tag, group_type, &provider, &self.id)?
                 .epoch()
                 .as_u64()
         };
@@ -2181,7 +2333,7 @@ impl<I: ChatIdentity> Chat<I> {
                 tag: new_tag,
                 roots: vec![me],
                 cap: sub,
-                mailboxes,
+                mailboxes: mailboxes.clone(),
             },
         )?;
         Self::push(&tx, &Action::GrantPublish { cap: publ })?;
@@ -2296,6 +2448,10 @@ impl<I: ChatIdentity> Chat<I> {
             }
         }
         tx.commit()?;
+        self.mailbox_join_retries.retain(|(t, _), _| *t != old_tag);
+        for mb in mailboxes {
+            self.reset_mailbox_join_retry(new_tag, mb, now);
+        }
         self.drain(d)?;
         Ok(new_tag)
     }
@@ -2765,12 +2921,15 @@ impl<I: ChatIdentity> Chat<I> {
             Self::push(&tx, &Action::Unsubscribe { tag })?;
         }
         let ancestors = store::tag_chain(&tx, tag)?;
-        for t in std::iter::once(tag).chain(
-            ancestors
-                .into_iter()
-                .map(|c| c.tag)
-                .filter(|&anc| anc != tag),
-        ) {
+        let deleted_tags: Vec<GroupTag> = std::iter::once(tag)
+            .chain(
+                ancestors
+                    .into_iter()
+                    .map(|c| c.tag)
+                    .filter(|&anc| anc != tag),
+            )
+            .collect();
+        for &t in &deleted_tags {
             if t != tag {
                 Self::purge_group_actions(&tx, t)?;
                 if store::has_pending_unsub(&tx, t)? {
@@ -2806,6 +2965,7 @@ impl<I: ChatIdentity> Chat<I> {
                 "members",
                 "history",
                 "deleted_messages",
+                "reactions",
                 "pending",
                 "offers",
                 "outgoing",
@@ -2820,6 +2980,8 @@ impl<I: ChatIdentity> Chat<I> {
             }
         }
         tx.commit()?;
+        self.mailbox_join_retries
+            .retain(|(t, _), _| !deleted_tags.contains(t));
         self.drain(d)?;
         Ok(())
     }
@@ -3118,6 +3280,9 @@ impl<I: ChatIdentity> Chat<I> {
         // message first.
         self.retry_due()?;
         self.drain(d)?;
+        if self.maybe_retry_unconfirmed_mailboxes()? > 0 {
+            self.drain(d)?;
+        }
         // Periodic PCS rotation & automatic retry of stalled UpdateProposals.
         let pcs_auto = self.maybe_auto_pcs()?;
         if pcs_auto > 0 {
@@ -3145,22 +3310,126 @@ impl<I: ChatIdentity> Chat<I> {
         Ok(())
     }
 
+    fn reset_mailbox_join_retry(&mut self, tag: GroupTag, mb: NodeId, now: u32) {
+        self.mailbox_join_retries.insert(
+            (tag, mb),
+            MailboxJoinRetry {
+                next_at: now.saturating_add(MAILBOX_JOIN_BACKOFF_S[0]),
+                attempts: 0,
+            },
+        );
+    }
+
+    /// For an open conversation administered by `me`, queue a `Join` refresh for
+    /// every active unconfirmed (`removed = 0 AND confirmed = 0`) mailbox listed
+    /// in `conv.mailboxes`. Returns the `(tag, mailbox)` pairs refreshed.
+    fn queue_unconfirmed_mailbox_refreshes(
+        tx: &rusqlite::Connection,
+        me: NodeId,
+        tag: GroupTag,
+    ) -> Result<Vec<(GroupTag, NodeId)>> {
+        let Some(conv) = store::conversation(tx, tag)? else {
+            return Ok(Vec::new());
+        };
+        if conv.admin != me || conv.closed || conv.mailboxes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let unconfirmed = store::unconfirmed_mailboxes(tx, tag, &conv.mailboxes)?;
+        let mut out = Vec::with_capacity(unconfirmed.len());
+        for mb in unconfirmed {
+            Action::queue_mailbox_refresh(tx, tag, mb)?;
+            out.push((tag, mb));
+        }
+        Ok(out)
+    }
+
+    /// Bounded periodic `Join` retry for active unconfirmed mailboxes on open
+    /// admin conversations: backs off `[60, 300, 900, 3600]` seconds, then
+    /// stops until restart, mailbox list change, explicit refresh, or stalled
+    /// outgoing delivery (spec/mls.md §5).
+    fn maybe_retry_unconfirmed_mailboxes(&mut self) -> Result<usize> {
+        let now = now_s();
+        let active_unconfirmed =
+            store::all_unconfirmed_admin_mailboxes(&self.conn, self.id.node_id())?;
+        let active_set: BTreeSet<(GroupTag, NodeId)> = active_unconfirmed.iter().copied().collect();
+        self.mailbox_join_retries
+            .retain(|k, _| active_set.contains(k));
+        if active_unconfirmed.is_empty() {
+            return Ok(0);
+        }
+        let mut due = Vec::new();
+        for key in active_unconfirmed {
+            match self.mailbox_join_retries.get(&key) {
+                None => {
+                    self.mailbox_join_retries.insert(
+                        key,
+                        MailboxJoinRetry {
+                            next_at: now.saturating_add(MAILBOX_JOIN_BACKOFF_S[0]),
+                            attempts: 0,
+                        },
+                    );
+                }
+                Some(entry)
+                    if entry.attempts < MAILBOX_JOIN_BACKOFF_S.len() && now >= entry.next_at =>
+                {
+                    due.push(key);
+                }
+                Some(_) => {}
+            }
+        }
+        if due.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut outcomes = Vec::with_capacity(due.len());
+        let mut queued = 0usize;
+        for (tag, mb) in due {
+            let inserted = Action::queue_mailbox_refresh(&tx, tag, mb)?;
+            if inserted {
+                queued += 1;
+            }
+            outcomes.push(((tag, mb), inserted));
+        }
+        tx.commit()?;
+        for (key, inserted) in outcomes {
+            if let Some(entry) = self.mailbox_join_retries.get_mut(&key) {
+                if inserted {
+                    entry.attempts += 1;
+                    entry.next_at = MAILBOX_JOIN_BACKOFF_S
+                        .get(entry.attempts)
+                        .map_or(u32::MAX, |&delay| now.saturating_add(delay));
+                } else if let Some(&delay) = MAILBOX_JOIN_BACKOFF_S.get(entry.attempts) {
+                    entry.next_at = now.saturating_add(delay);
+                }
+            }
+        }
+        Ok(queued)
+    }
+
     /// Every unacked `Text` past its deadline: that attempt failed
     /// (spec/delivery.md §5). It is sent again, or after the last attempt
     /// it is "not delivered".
     fn retry_due(&mut self) -> Result<()> {
+        let now = now_s();
+        let me = self.id.node_id();
         let tx = self.conn.transaction()?;
         let due: Vec<(Vec<u8>, Vec<u8>, u32)> = {
             let mut st = tx.prepare(
                 "SELECT tag, msg_id, attempts FROM outgoing
                  WHERE state = 'pending' AND deadline <= ?1",
             )?;
-            st.query_map(params![now_s()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            st.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<rusqlite::Result<_>>()?
         };
+        let mut refreshed_tags: BTreeSet<GroupTag> = BTreeSet::new();
+        let mut refreshed_mailboxes: Vec<(GroupTag, NodeId)> = Vec::new();
         for (tag, msg_id, attempts) in due {
             let tag = GroupTag(tag.as_slice().try_into()?);
             let msg_id: [u8; 8] = msg_id.as_slice().try_into()?;
+            if refreshed_tags.insert(tag) {
+                refreshed_mailboxes
+                    .extend(Self::queue_unconfirmed_mailbox_refreshes(&tx, me, tag)?);
+            }
             // Isolate each retry in its own savepoint so one unjoined/restored
             // conversation cannot block retries or PCS for every other group (N11).
             if atomically(&tx, || {
@@ -3183,7 +3452,7 @@ impl<I: ChatIdentity> Chat<I> {
                 "SELECT tag FROM conversations
                  WHERE unsub_after IS NOT NULL AND unsub_after <= ?1",
             )?;
-            st.query_map(params![now_s()], |r| r.get(0))?
+            st.query_map(params![now], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?
         };
         for raw in unsub_due {
@@ -3191,6 +3460,9 @@ impl<I: ChatIdentity> Chat<I> {
             Self::finish_deferred_unsub(&tx, tag)?;
         }
         tx.commit()?;
+        for (tag, mb) in refreshed_mailboxes {
+            self.reset_mailbox_join_retry(tag, mb, now);
+        }
         Ok(())
     }
 
@@ -3542,6 +3814,38 @@ impl<I: ChatIdentity> Chat<I> {
         Ok(())
     }
 
+    /// Encrypt `Plain::Reaction` in the group's current epoch and queue it
+    /// (spec/mls.md §4). Reactions are not acked or retried by chat.
+    fn push_reaction(
+        tx: &rusqlite::Connection,
+        id: &I,
+        tag: GroupTag,
+        reaction: &ReactionPayload,
+    ) -> Result<[u8; 16]> {
+        let msg = {
+            let provider = Provider::new(tx);
+            let mut group = MlsGroup::load(provider.storage(), &GroupId::from_slice(&tag.0))?
+                .ok_or_else(|| anyhow!("no MLS group"))?;
+            let plain = Plain::Reaction {
+                id: random(),
+                reaction: Box::new(reaction.clone()),
+            };
+            mls_bytes(&group.create_message(&provider, &MlsSigner(id), &plain.encode())?)?
+        };
+        let payload = Envelope {
+            tag,
+            body: Body::App { msg },
+        }
+        .encode()?;
+        ensure!(
+            payload.len() <= crate::daemon::MAX_GROUP_PAYLOAD,
+            "encrypted reaction exceeds network limit ({} > {} bytes)",
+            payload.len(),
+            crate::daemon::MAX_GROUP_PAYLOAD
+        );
+        Self::push(tx, &Action::SendGroup { tag, payload })
+    }
+
     /// Send own `Text` `msg_id` again by hand, after it was "not
     /// delivered": the count of attempts starts again (spec/mls.md §4).
     pub fn retry(&mut self, tag: GroupTag, msg_id: [u8; 8], d: &mut impl Daemon) -> Result<()> {
@@ -3565,6 +3869,7 @@ impl<I: ChatIdentity> Chat<I> {
             "UPDATE outgoing SET attempts = 0 WHERE tag = ?1 AND msg_id = ?2",
             params![&tag.0[..], &msg_id[..]],
         )?;
+        let refreshed = Self::queue_unconfirmed_mailbox_refreshes(&tx, self.id.node_id(), tag)?;
         let state = Self::attempt(&tx, &self.id, tag, msg_id)?;
         ensure!(
             state == Delivery::Pending,
@@ -3572,6 +3877,10 @@ impl<I: ChatIdentity> Chat<I> {
         );
         Self::set_delivery(&tx, tag, msg_id, state)?;
         tx.commit()?;
+        let now = now_s();
+        for (t, mb) in refreshed {
+            self.reset_mailbox_join_retry(t, mb, now);
+        }
         self.drain(d)?;
         Ok(())
     }
@@ -3661,6 +3970,9 @@ impl<I: ChatIdentity> Chat<I> {
         }
         if let Some((tag, cap_version)) = parse_join_refused(del) {
             return Self::on_full(tx, id, tag, del.src, cap_version, sent_mailboxes);
+        }
+        if let Some((tag, cap_version)) = parse_join_ack(del) {
+            return Self::on_join_ack(tx, id, tag, del.src, cap_version);
         }
         let Some(env) = Envelope::decode_for(&del.payload, del.group)? else {
             return Ok(()); // not an MLS-layer type: ignored (spec/mls.md §3)
@@ -3908,13 +4220,58 @@ impl<I: ChatIdentity> Chat<I> {
         Ok(())
     }
 
+    /// A mailbox's `JoinAck` confirming it committed `Join` at `cap_version`
+    /// (spec/mailbox.md §3, spec/mls.md §5): marks the mailbox confirmed when
+    /// active, unconfirmed, and matching `cur_ver`, and shortens pending
+    /// outgoing message deadlines (with retries left) so messages that raced
+    /// with `Join` + `Subscribe` retry promptly. Duplicate, stale, removed,
+    /// non-admin, or closed deliveries write nothing so `processed` does not
+    /// grow.
+    fn on_join_ack(
+        tx: &rusqlite::Connection,
+        id: &I,
+        tag: GroupTag,
+        mailbox: NodeId,
+        cap_version: u32,
+    ) -> Result<()> {
+        let Some(conv) = store::conversation(tx, tag)? else {
+            return Ok(());
+        };
+        if conv.admin != id.node_id() || conv.closed {
+            return Ok(());
+        }
+        let state = store::mailbox_state(tx, tag, mailbox)?;
+        if let Some((_, true, _)) = state {
+            return Ok(());
+        }
+        ensure!(
+            conv.mailboxes.contains(&mailbox),
+            "a JoinAck from a node the group doesn't list as a mailbox"
+        );
+        let Some((cur_ver, false, false)) = state else {
+            return Ok(());
+        };
+        if cap_version != cur_ver {
+            return Ok(());
+        }
+        store::confirm_mailbox(tx, tag, mailbox)?;
+        let fast_deadline = now_s().saturating_add(JOIN_ACK_FAST_RETRY_S);
+        tx.execute(
+            "UPDATE outgoing SET deadline = ?2
+             WHERE tag = ?1 AND state = 'pending' AND attempts < ?3
+               AND deadline IS NOT NULL AND deadline > ?2",
+            params![&tag.0[..], fast_deadline, MAX_ATTEMPTS],
+        )?;
+        Ok(())
+    }
+
     /// A mailbox's `JoinRefused` (full, with `cap_version`) or legacy
     /// `Refused` (full) answering a `Join` this admin sent (spec/mailbox.md
     /// §3, spec/mls.md §5): drops the mailbox, revokes its subscribe
     /// capability, clears cached Welcomes, updates the daemon via
     /// `SetMailboxes`, and broadcasts `GroupMailboxes` when other active
-    /// members exist. Ignored once a `Stored` ack confirmed that mailbox's
-    /// current addition, or when `cap_version` is stale.
+    /// members exist. Ignored once a `JoinAck` or `Stored` ack confirmed that
+    /// mailbox's current addition, or when `cap_version` is stale.
     fn on_full(
         tx: &rusqlite::Connection,
         id: &I,
@@ -3986,7 +4343,7 @@ impl<I: ChatIdentity> Chat<I> {
         }
         store::require_revocation_room(tx, tag, [mailbox])?;
         conv.mailboxes.retain(|m| *m != mailbox);
-        store::mark_mailbox_removed(tx, tag, mailbox)?;
+        store::mark_mailbox_removed(tx, tag, mailbox, true)?;
         store::clear_cached_welcomes(tx, tag)?;
         let has_others = {
             let provider = Provider::new(tx);
@@ -5351,6 +5708,24 @@ impl<I: ChatIdentity> Chat<I> {
                             )?;
                         }
                     }
+                    // Applies to both others' reactions and any newer self-sent
+                    // reaction recovered from a mailbox pull after restore
+                    // (`put_reaction` ignores `version <= stored`).
+                    Some(Plain::Reaction { reaction, .. }) => {
+                        if !store::is_deleted(tx, tag, reaction.target_src, reaction.target_msg_id)?
+                        {
+                            store::put_reaction(
+                                tx,
+                                tag,
+                                reaction.target_src,
+                                reaction.target_msg_id,
+                                del.src,
+                                reaction.version,
+                                &reaction.emoji,
+                                now_s(),
+                            )?;
+                        }
+                    }
                     Some(Plain::Name { .. }) | None => {} // self-sent Name or unknown types ignored
                 }
             }
@@ -6480,6 +6855,69 @@ impl<I: ChatIdentity> Chat<I> {
         Ok(id)
     }
 
+    /// Set, replace, or remove (`emoji == ""`) this device's emoji reaction on
+    /// message `(target_src, target_msg_id)` in conversation `tag`
+    /// (spec/mls.md §4). Returns `false` as a no-op if the stored reaction
+    /// already matches `emoji`.
+    pub fn react(
+        &mut self,
+        tag: GroupTag,
+        target_src: NodeId,
+        target_msg_id: [u8; 8],
+        emoji: &str,
+        d: &mut impl Daemon,
+    ) -> Result<bool> {
+        validate_reaction_emoji(emoji)?;
+        self.drain(d)?;
+        let conv =
+            store::conversation(&self.conn, tag)?.ok_or_else(|| anyhow!("no such conversation"))?;
+        ensure!(!conv.closed, "conversation closed");
+        ensure!(
+            store::join_state(&self.conn, tag)?.as_deref() != Some("leaving"),
+            "leaving this conversation"
+        );
+        let target_exists: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM history WHERE tag = ?1 AND src = ?2 AND msg_id = ?3)",
+            params![&tag.0[..], &target_src.0[..], &target_msg_id[..]],
+            |r| r.get(0),
+        )?;
+        ensure!(target_exists, "no such message in conversation");
+        let me = self.id.node_id();
+        let tx = self.conn.transaction()?;
+        let existing = store::own_reaction(&tx, tag, target_src, target_msg_id, me)?;
+        let current_emoji = existing.as_ref().map(|(_, e)| e.as_str()).unwrap_or("");
+        if current_emoji == emoji {
+            return Ok(false);
+        }
+        let version = match existing {
+            Some((prev, _)) => prev
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("reaction version limit reached"))?,
+            None => 1,
+        };
+        let payload = ReactionPayload {
+            target_src,
+            target_msg_id,
+            version,
+            emoji: emoji.to_owned(),
+        };
+        Self::push_reaction(&tx, &self.id, tag, &payload)?;
+        store::put_reaction(
+            &tx,
+            tag,
+            target_src,
+            target_msg_id,
+            me,
+            version,
+            emoji,
+            now_s(),
+        )?;
+        store::bump_msgs_since_pcs(&tx, tag)?;
+        tx.commit()?;
+        self.drain(d)?;
+        Ok(true)
+    }
+
     /// This device's display name, if set (spec/mls.md §4).
     pub fn own_name(&self) -> Result<Option<String>> {
         Ok(store::own_name(&self.conn)?.map(|(n, _)| n))
@@ -6616,11 +7054,19 @@ impl<I: ChatIdentity> Chat<I> {
     }
 
     pub fn history(&self, tag: GroupTag) -> Result<Vec<Line>> {
+        let mut reactions = store::reactions_for_tag(&self.conn, tag)?;
         let mut st = self
             .conn
             .prepare(&format!("{LINE_SELECT} WHERE h.tag = ?2 ORDER BY h.seq"))?;
         let rows = st.query_map(params![&self.id.node_id().0[..], &tag.0[..]], line_row)?;
-        rows.map(|r| line(r?).map(|(_, l)| l)).collect()
+        rows.map(|r| {
+            let (_, mut l) = line(r?)?;
+            if let Some(rs) = reactions.remove(&(l.src, l.id)) {
+                l.reactions = rs;
+            }
+            Ok(l)
+        })
+        .collect()
     }
 
     /// Chronological history for `tag` stitched across any locally superseded
@@ -6702,6 +7148,11 @@ impl<I: ChatIdentity> Chat<I> {
         )?;
         if n > 0 {
             store::mark_deleted(&tx, tag, src, msg_id)?;
+            tx.execute(
+                "DELETE FROM reactions
+                 WHERE tag = ?1 AND target_src = ?2 AND target_msg_id = ?3",
+                params![&tag.0[..], &src.0[..], &msg_id[..]],
+            )?;
         }
         if src == self.id.node_id() {
             let op_id: Option<Vec<u8>> = tx
@@ -6837,6 +7288,15 @@ impl<I: ChatIdentity> Chat<I> {
                             && s.pending_msg.is_some()
                             && s.pending_queued.is_some()
                     });
+                let (unconfirmed_mailboxes, full_refused_mailboxes) =
+                    if c.admin == self.id.node_id() && !c.closed {
+                        (
+                            store::unconfirmed_mailboxes(&self.conn, c.tag, &c.mailboxes)?,
+                            store::full_refused_mailboxes(&self.conn, c.tag)?,
+                        )
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
                 Ok(ConvStatus {
                     unread: unread as usize,
                     unacked: count(Delivery::Pending)?,
@@ -6848,6 +7308,8 @@ impl<I: ChatIdentity> Chat<I> {
                     admin: c.admin,
                     mailboxes: c.mailboxes,
                     mailboxes_version: c.mailboxes_version,
+                    unconfirmed_mailboxes,
+                    full_refused_mailboxes,
                     epoch,
                     roster,
                     member_last_active,
@@ -6964,6 +7426,11 @@ impl<I: ChatIdentity> Chat<I> {
              WHERE tag IN (SELECT tag FROM conversations WHERE admin = ?1)
                 OR tag NOT IN (SELECT tag FROM conversations)",
             params![&me.0[..]],
+        )?;
+        tx.execute(
+            "DELETE FROM reactions
+             WHERE tag NOT IN (SELECT tag FROM conversations)",
+            [],
         )?;
         tx.execute(
             "UPDATE outgoing SET state = 'not_delivered', deadline = NULL, net_id = NULL

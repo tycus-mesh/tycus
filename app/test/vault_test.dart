@@ -1243,6 +1243,7 @@ void main() {
         text: 'Top secret message body',
         mine: false,
         originTag: 'c1',
+        reactions: [],
       );
 
       final notes = tracker.update(

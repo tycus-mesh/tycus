@@ -6,7 +6,7 @@ The daemon and its CLI: one binary, `node`, that runs `mesh-core` over QUIC and 
   - hop requests and replies on stream links, radio link integration, and custody ([spec/net.md](../../spec/net.md), [spec/link.md](../../spec/link.md));
   - durability ([spec/delivery.md](../../spec/delivery.md));
   - the app interface over a Unix socket ([spec/app.md](../../spec/app.md));
-  - enrollment ([spec/enroll.md](../../spec/enroll.md)), and the mailbox ([spec/mailbox.md](../../spec/mailbox.md)): configure `mailbox <total bytes>` and add one `mailbox_allow <group tag>` line per new group. Existing groups keep their logs across restarts. A member node pulls from its groups' mailboxes when a link it dials comes up, when it gains a route to a mailbox, or when a non-admin subscribes;
+  - enrollment ([spec/enroll.md](../../spec/enroll.md)), and the mailbox ([spec/mailbox.md](../../spec/mailbox.md)): configure `mailbox <total bytes>` (1 MiB reserved per group); any enrolled network member's group is admitted up to that capacity, and groups are reclaimed when revoked or when their admin is revoked from the network. Existing groups keep their logs across restarts. A member node pulls from its groups' mailboxes when a link it dials comes up, when it gains a route to a mailbox, or when a non-admin subscribes;
   - encrypted media blob storage and `msg-blob/1` transfers ([spec/media.md](../../spec/media.md));
   - identity backup and restore ([spec/backup.md](../../spec/backup.md)) and local vault encryption at rest ([spec/vault.md](../../spec/vault.md)).
 - **Code:**

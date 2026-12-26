@@ -4,13 +4,13 @@
 mod cli;
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cli::Net;
 use identity::NodeKey;
 use mesh_core::NodeId;
 use mesh_core::cred::{self, Network};
-use node::admin::{MAX_OPEN_INVITES, MAX_OPEN_INVITES_PER_ADMIN, request_invite};
+use node::admin::{MAX_OPEN_INVITES, MAX_OPEN_INVITES_PER_ADMIN, MAX_TTL_S, request_invite};
 use node::config::{NodeConfig, unhex16};
 use node::invite::Token;
 use node::quic;
@@ -221,13 +221,25 @@ fn bounds_open_invite_cap_and_missing_enroll_listener() {
 
     // TTL bounds enforced.
     assert!(n.client("admin").remote_invite(59, None).is_err());
-    assert!(n.client("admin").remote_invite(86_401, None).is_err());
+    assert!(n.client("admin").remote_invite(604_801, None).is_err());
 
-    // Per-admin open-invite cap (MAX_OPEN_INVITES_PER_ADMIN = 4).
-    for _ in 0..MAX_OPEN_INVITES_PER_ADMIN {
+    // Per-admin open-invite cap (MAX_OPEN_INVITES_PER_ADMIN = 64), including
+    // maximum TTL (7 days = 604_800 s). Fits cleanly within ADMIT_PER_MIN (120).
+    let before_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let max_ttl_tok = n.client("admin").remote_invite(MAX_TTL_S, None).unwrap();
+    let max_ttl_decoded = Token::decode(&max_ttl_tok).unwrap();
+    assert!(
+        u64::from(max_ttl_decoded.expires) >= before_s + u64::from(MAX_TTL_S) - 5,
+        "7-day invite expiry {} was clamped (before_s={before_s})",
+        max_ttl_decoded.expires
+    );
+    for _ in 1..MAX_OPEN_INVITES_PER_ADMIN {
         n.client("admin").remote_invite(600, None).unwrap();
     }
-    // All four reservations survive an issuer restart.
+    // All 64 reservations survive an issuer restart.
     n.kill("home");
     n.start("home");
     n.wait_up("home", "admin");
@@ -238,7 +250,7 @@ fn bounds_open_invite_cap_and_missing_enroll_listener() {
     );
 
     // Second admin can still mint (not starved by first admin's cap), up to
-    // the global MAX_OPEN_INVITES = 16 cap.
+    // the global MAX_OPEN_INVITES = 256 cap.
     n.init("admin2", false);
     strip_enroll(&n.nodes["admin2"].dir);
     n.start("admin2");
@@ -247,14 +259,14 @@ fn bounds_open_invite_cap_and_missing_enroll_listener() {
     n.wait_up("admin2", "home");
 
     // Pre-fill remaining global slots locally on home:
-    // usable so far = 1 (admin_tok) + 4 (admin) + 1 (admin2_tok) = 6.
+    // usable so far = 1 (admin_tok) + MAX_OPEN_INVITES_PER_ADMIN + 1 (admin2_tok).
     let prefill = MAX_OPEN_INVITES - (MAX_OPEN_INVITES_PER_ADMIN + 2) - 1;
     for _ in 0..prefill {
         n.client("home").invite(0, 600, None).unwrap();
     }
-    // 16th usable invite via admin2 succeeds:
+    // Final usable invite via admin2 succeeds:
     n.client("admin2").remote_invite(600, None).unwrap();
-    // 17th hits global MAX_OPEN_INVITES and returns RateLimited:
+    // Next hits global MAX_OPEN_INVITES and returns RateLimited:
     let err = n.client("admin2").remote_invite(600, None).unwrap_err();
     assert!(
         format!("{err:#}").contains("too many open invitations"),

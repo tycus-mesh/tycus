@@ -22,14 +22,14 @@ zeroize.workspace = true
 # Without serial ports: a phone supplies its radio as a byte stream
 # (`lora app`, spec/app.md §8), and links no serial port library (IOKit on
 # iOS).
-node = { path = "../node", default-features = false, features = ["chat", "blobs", "backup", "at-rest"] }
+node = { path = "../node", default-features = false, features = ["chat", "blobs", "backup", "at-rest", "push"] }
 ogg = "0.9"
 rnode = { path = "../rnode", default-features = false }
 rusty-opus = "1"
 
 # A desktop (development) build also takes RNodes on serial ports.
 [target.'cfg(target_os = "linux")'.dependencies]
-node = { path = "../node", default-features = false, features = ["chat", "serial", "blobs", "backup", "at-rest"] }
+node = { path = "../node", default-features = false, features = ["chat", "serial", "blobs", "backup", "at-rest", "push"] }
 
 [dev-dependencies]
 node = { path = "../node", default-features = false, features = ["test-failpoints"] }

@@ -59,6 +59,9 @@ class FakeFacade implements Facade {
   /// Runs on `downloadAttachment`, returning the local cached path (or throw).
   Future<String> Function(AttachmentMessage message)? onDownloadAttachment;
 
+  /// Runs on `react`, before it succeeds (throw to simulate failure).
+  void Function(String conv, String from, String msg, String emoji)? onReact;
+
   /// Runs on `deleteMessage`, before it succeeds (throw to simulate failure).
   void Function(String conv, String from, String msg)? onDeleteMessage;
 
@@ -210,6 +213,8 @@ class FakeFacade implements Facade {
                 isAdmin: c.isAdmin,
                 hasMailbox: c.hasMailbox,
                 mailboxes: c.mailboxes,
+                unconfirmedMailboxes: c.unconfirmedMailboxes,
+                fullRefusedMailboxes: c.fullRefusedMailboxes,
                 members: c.members,
                 memberInfo: c.memberInfo,
                 closed: c.closed,
@@ -254,6 +259,16 @@ class FakeFacade implements Facade {
                 isAdmin: c.isAdmin,
                 hasMailbox: normalized.isNotEmpty,
                 mailboxes: normalized,
+                unconfirmedMailboxes: [
+                  for (final m in normalized)
+                    if (!c.mailboxes.contains(m) ||
+                        c.unconfirmedMailboxes.contains(m))
+                      m,
+                ],
+                fullRefusedMailboxes: [
+                  for (final m in c.fullRefusedMailboxes)
+                    if (!normalized.contains(m)) m,
+                ],
                 members: c.members,
                 memberInfo: c.memberInfo,
                 closed: c.closed,
@@ -281,6 +296,48 @@ class FakeFacade implements Facade {
   Future<void> refreshGroupMailboxes(String conv) async {
     calls.add('refreshGroupMailboxes $conv');
     onRefreshGroupMailboxes?.call(conv);
+    tick();
+  }
+
+  void Function(String conv)? onDismissMailboxFullNotices;
+
+  @override
+  Future<void> dismissMailboxFullNotices(String conv) async {
+    calls.add('dismissMailboxFullNotices $conv');
+    onDismissMailboxFullNotices?.call(conv);
+    convs = [
+      for (final c in convs)
+        c.id == conv
+            ? Conversation(
+                id: c.id,
+                name: c.name,
+                avatar: c.avatar,
+                admin: c.admin,
+                isAdmin: c.isAdmin,
+                hasMailbox: c.hasMailbox,
+                mailboxes: c.mailboxes,
+                unconfirmedMailboxes: c.unconfirmedMailboxes,
+                fullRefusedMailboxes: const [],
+                members: c.members,
+                memberInfo: c.memberInfo,
+                closed: c.closed,
+                outOfSync: c.outOfSync,
+                rejoining: c.rejoining,
+                leaving: c.leaving,
+                unacked: c.unacked,
+                notDelivered: c.notDelivered,
+                unread: c.unread,
+                last: c.last,
+                replacesTag: c.replacesTag,
+                ancestorTags: c.ancestorTags,
+                pendingMigrations: c.pendingMigrations,
+                pendingRehomeMembers: c.pendingRehomeMembers,
+                lastPcsAtS: c.lastPcsAtS,
+                pcsPending: c.pcsPending,
+                postQuantum: c.postQuantum,
+              )
+            : c,
+    ];
     tick();
   }
 
@@ -436,6 +493,46 @@ class FakeFacade implements Facade {
   }
 
   @override
+  Future<void> react(String conv, String from, String msg, String emoji) async {
+    calls.add('react $conv $from $msg $emoji');
+    onReact?.call(conv, from, msg, emoji);
+    final list = histories[conv];
+    if (list != null) {
+      histories[conv] = [
+        for (final m in list)
+          if (m.originTag == conv && m.from == from && m.id == msg)
+            Message(
+              from: m.from,
+              mine: m.mine,
+              id: m.id,
+              text: m.text,
+              attachment: m.attachment,
+              atS: m.atS,
+              delivery: m.delivery,
+              attempts: m.attempts,
+              meta: m.meta,
+              originTag: m.originTag,
+              systemDivider: m.systemDivider,
+              reactions: [
+                for (final r in m.reactions)
+                  if (!r.mine) r,
+                if (emoji.isNotEmpty)
+                  Reaction(
+                    from: meValue.id,
+                    mine: true,
+                    emoji: emoji,
+                    atS: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+                  ),
+              ],
+            )
+          else
+            m,
+      ];
+    }
+    tick();
+  }
+
+  @override
   Future<void> deleteMessage(String conv, String from, String msg) async {
     calls.add('deleteMessage $conv $from $msg');
     onDeleteMessage?.call(conv, from, msg);
@@ -498,6 +595,8 @@ class FakeFacade implements Facade {
                 isAdmin: c.isAdmin,
                 hasMailbox: c.hasMailbox,
                 mailboxes: c.mailboxes,
+                unconfirmedMailboxes: c.unconfirmedMailboxes,
+                fullRefusedMailboxes: c.fullRefusedMailboxes,
                 members: c.members,
                 memberInfo: c.memberInfo,
                 closed: c.closed,
@@ -551,6 +650,8 @@ class FakeFacade implements Facade {
         isAdmin: true,
         hasMailbox: old.hasMailbox,
         mailboxes: old.mailboxes,
+        unconfirmedMailboxes: old.mailboxes,
+        fullRefusedMailboxes: const [],
         members: [meValue.id],
         memberInfo: const [],
         closed: false,
@@ -584,6 +685,7 @@ class FakeFacade implements Facade {
           atS: 1000,
           originTag: newTag,
           systemDivider: 'moved',
+          reactions: const [],
         ),
       ];
       tick();
@@ -610,6 +712,8 @@ class FakeFacade implements Facade {
                 isAdmin: c.isAdmin,
                 hasMailbox: c.hasMailbox,
                 mailboxes: c.mailboxes,
+                unconfirmedMailboxes: c.unconfirmedMailboxes,
+                fullRefusedMailboxes: c.fullRefusedMailboxes,
                 members: c.members,
                 memberInfo: c.memberInfo,
                 closed: c.closed,
@@ -659,6 +763,39 @@ class FakeFacade implements Facade {
   Future<List<String>> logTail(int lines) async => [];
   @override
   Future<void> networkChanged() async => calls.add('networkChanged');
+
+  bool quicSuspended = false;
+
+  @override
+  Future<void> setQuicSuspended(bool suspended) async {
+    _requireStarted();
+    calls.add('setQuicSuspended $suspended');
+    quicSuspended = suspended;
+  }
+
+  String? pushUrl;
+  String? pushAuthToken;
+  bool pushSyncedValue = false;
+
+  @override
+  Future<void> setPushRegistration(String url, String authToken) async {
+    _requireStarted();
+    calls.add('setPushRegistration $url');
+    pushUrl = url;
+    pushAuthToken = authToken;
+  }
+
+  @override
+  Future<void> clearPushRegistration() async {
+    _requireStarted();
+    calls.add('clearPushRegistration');
+    pushUrl = null;
+    pushAuthToken = null;
+    pushSyncedValue = false;
+  }
+
+  @override
+  Future<bool> pushSynced() async => pushSyncedValue;
 
   // The interfaces.
   List<Medium> media = [];
@@ -1514,7 +1651,10 @@ Conversation conv(
   bool isAdmin = true,
   bool hasMailbox = true,
   List<String>? mailboxes,
+  List<String> unconfirmedMailboxes = const [],
+  List<String> fullRefusedMailboxes = const [],
   bool closed = false,
+  int unacked = 0,
   int notDelivered = 0,
   int unread = 0,
   bool outOfSync = false,
@@ -1540,13 +1680,15 @@ Conversation conv(
     isAdmin: isAdmin,
     hasMailbox: mailboxes != null ? mailboxes.isNotEmpty : hasMailbox,
     mailboxes: effectiveMailboxes,
+    unconfirmedMailboxes: unconfirmedMailboxes,
+    fullRefusedMailboxes: fullRefusedMailboxes,
     members: members,
     memberInfo: memberInfo,
     closed: closed,
     outOfSync: outOfSync,
     rejoining: rejoining,
     leaving: leaving,
-    unacked: 0,
+    unacked: unacked,
     notDelivered: notDelivered,
     unread: unread,
     last: last,
@@ -1569,6 +1711,8 @@ Conversation withUnread(Conversation c, int n) => Conversation(
   isAdmin: c.isAdmin,
   hasMailbox: c.hasMailbox,
   mailboxes: c.mailboxes,
+  unconfirmedMailboxes: c.unconfirmedMailboxes,
+  fullRefusedMailboxes: c.fullRefusedMailboxes,
   members: c.members,
   memberInfo: c.memberInfo,
   closed: c.closed,

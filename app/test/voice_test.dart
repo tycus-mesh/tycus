@@ -315,6 +315,7 @@ void main() {
               attachment: _voiceAttachment(),
               atS: 1700000001,
               originTag: 'c1',
+              reactions: const [],
             ),
             Message(
               from: 'bob1',
@@ -324,6 +325,7 @@ void main() {
               attachment: _voiceAttachment(blobId: 'bb' * 32),
               atS: 1700000002,
               originTag: 'c1',
+              reactions: const [],
             ),
           ],
         ),
@@ -520,6 +522,7 @@ void main() {
                 ),
                 atS: 1700000000,
                 originTag: 'c1',
+                reactions: const [],
               ),
               Message(
                 from: _me,
@@ -534,6 +537,7 @@ void main() {
                 ),
                 atS: 1700000010,
                 originTag: 'c1',
+                reactions: const [],
               ),
             ],
           };

@@ -27,6 +27,8 @@ pub const ALPN: &[u8] = b"msg-node/1";
 pub const BLOB_ALPN: &[u8] = b"msg-blob/1";
 /// ALPN protocol id for delegated admin operations (spec/enroll.md §7).
 pub const ADMIN_ALPN: &[u8] = b"msg-admin/1";
+/// ALPN protocol id for push notification endpoint registration.
+pub const PUSH_ALPN: &[u8] = b"msg-push/1";
 
 /// DER prefix of an Ed25519 SubjectPublicKeyInfo (RFC 8410).
 const ED25519_SPKI_PREFIX: [u8; 12] = [
@@ -252,21 +254,22 @@ fn client(id: &Identity, allowed: Allowed, alpn: &[u8]) -> Result<rustls::Client
 /// Main port, server side: any client key, handshake verified. The client
 /// is admitted by its credentials afterwards. Advertises `msg-node/1` only.
 pub fn server_config(id: &Identity) -> Result<rustls::ServerConfig> {
-    server_config_with_alpns(id, false, false)
+    server_config_with_alpns(id, false, false, false)
 }
 
 /// Main port, server side with mailbox blob support enabled (spec/media.md §4):
 /// advertises both `msg-node/1` and `msg-blob/1`.
 pub fn server_config_with_blobs(id: &Identity) -> Result<rustls::ServerConfig> {
-    server_config_with_alpns(id, true, false)
+    server_config_with_alpns(id, true, false, false)
 }
 
 /// Main port, server side advertising `msg-node/1` plus optionally
-/// `msg-blob/1` (`blobs`) and `msg-admin/1` (`admin`).
+/// `msg-blob/1` (`blobs`), `msg-admin/1` (`admin`), and `msg-push/1` (`push`).
 pub fn server_config_with_alpns(
     id: &Identity,
     blobs: bool,
     admin: bool,
+    push: bool,
 ) -> Result<rustls::ServerConfig> {
     let mut alpns: Vec<&[u8]> = vec![ALPN];
     if blobs {
@@ -274,6 +277,9 @@ pub fn server_config_with_alpns(
     }
     if admin {
         alpns.push(ADMIN_ALPN);
+    }
+    if push {
+        alpns.push(PUSH_ALPN);
     }
     server(id, Allowed::AnyKey, &alpns)
 }
@@ -297,6 +303,12 @@ pub fn blob_client_config(id: &Identity, expected: NodeIdBytes) -> Result<rustls
 /// pins the issuer's expected `NodeId` and presents our own certificate.
 pub fn admin_client_config(id: &Identity, expected: NodeIdBytes) -> Result<rustls::ClientConfig> {
     client(id, Allowed::Id(expected), ADMIN_ALPN)
+}
+
+/// Push registration client (`msg-push/1`):
+/// pins the home server's expected `NodeId` and presents our own certificate.
+pub fn push_client_config(id: &Identity, expected: NodeIdBytes) -> Result<rustls::ClientConfig> {
+    client(id, Allowed::Id(expected), PUSH_ALPN)
 }
 
 /// Enrollment port, server side: any client key, handshake still verified.

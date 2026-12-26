@@ -84,6 +84,13 @@ pub struct Conversation {
     pub has_mailbox: bool,
     /// Current mailboxes serving this conversation, in priority order (32-hex node IDs).
     pub mailboxes: Vec<String>,
+    /// Active listed mailboxes not yet confirmed by a `Stored` ack (admin only on
+    /// open conversations; empty otherwise; 32-hex node IDs).
+    pub unconfirmed_mailboxes: Vec<String>,
+    /// Mailboxes automatically removed after refusing `Join` as full until
+    /// dismissed or re-added (admin only on open conversations; empty otherwise;
+    /// 32-hex node IDs).
+    pub full_refused_mailboxes: Vec<String>,
     pub members: Vec<String>,
     pub member_info: Vec<MemberInfo>,
     pub closed: bool,
@@ -200,6 +207,13 @@ pub struct MessageMeta {
     pub mailbox: Option<MailboxDeliveryMeta>,
 }
 
+pub struct Reaction {
+    pub from: String,
+    pub mine: bool,
+    pub emoji: String,
+    pub at_s: i64,
+}
+
 pub struct Message {
     pub from: String,
     pub mine: bool,
@@ -217,6 +231,8 @@ pub struct Message {
     pub origin_tag: String,
     /// Non-null for quiet system dividers (e.g. `"moved"` at a re-home boundary).
     pub system_divider: Option<String>,
+    /// Active emoji reactions on this message, ordered chronologically by receipt.
+    pub reactions: Vec<Reaction>,
 }
 
 pub struct Peer {
@@ -380,6 +396,8 @@ impl From<app_core::Conversation> for Conversation {
             is_admin: c.is_admin,
             has_mailbox: c.has_mailbox,
             mailboxes: c.mailboxes,
+            unconfirmed_mailboxes: c.unconfirmed_mailboxes,
+            full_refused_mailboxes: c.full_refused_mailboxes,
             members: c.members,
             member_info: c.member_info.into_iter().map(Into::into).collect(),
             closed: c.closed,
@@ -545,6 +563,17 @@ impl From<app_core::MessageMeta> for MessageMeta {
     }
 }
 
+impl From<app_core::Reaction> for Reaction {
+    fn from(r: app_core::Reaction) -> Self {
+        Self {
+            from: r.from,
+            mine: r.mine,
+            emoji: r.emoji,
+            at_s: r.at_s,
+        }
+    }
+}
+
 impl From<app_core::Message> for Message {
     fn from(m: app_core::Message) -> Self {
         Self {
@@ -559,6 +588,7 @@ impl From<app_core::Message> for Message {
             meta: m.meta.map(Into::into),
             origin_tag: m.origin_tag,
             system_divider: m.system_divider,
+            reactions: m.reactions.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -845,6 +875,12 @@ pub fn refresh_group_mailboxes(conv: String) -> Result<()> {
     Ok(app_core::refresh_group_mailboxes(&conv)?)
 }
 
+/// Clear any full-mailbox refusal notices for `conv` (admin only, see
+/// `app_core::dismiss_mailbox_full_notices`).
+pub fn dismiss_mailbox_full_notices(conv: String) -> Result<()> {
+    Ok(app_core::dismiss_mailbox_full_notices(&conv)?)
+}
+
 pub fn offer(conv: String) -> Result<String> {
     Ok(app_core::offer(&conv)?)
 }
@@ -947,6 +983,12 @@ pub fn set_media_auto_download(policy: AutoDownloadPolicy) -> Result<()> {
 
 pub fn retry(conv: String, msg: String) -> Result<()> {
     Ok(app_core::retry(&conv, &msg)?)
+}
+
+/// Set, replace, or remove (`emoji == ""`) this device's emoji reaction on a
+/// message (see `app_core::react`).
+pub fn react(conv: String, from: String, msg: String, emoji: String) -> Result<()> {
+    Ok(app_core::react(&conv, &from, &msg, &emoji)?)
 }
 
 /// Remove a message from this device's local history (see
@@ -1663,4 +1705,20 @@ pub fn vault_profile_os_aliases(root_dir: String, data_dir: String) -> Vec<Strin
 
 pub fn vault_wipe_dir(root_dir: String, data_dir: String) -> Result<Vec<String>> {
     Ok(app_core::vault_wipe_dir(&root_dir, &data_dir)?)
+}
+
+pub fn set_push_registration(push_url: String, auth_token: String) -> Result<()> {
+    Ok(app_core::set_push_registration(push_url, auth_token)?)
+}
+
+pub fn clear_push_registration() -> Result<()> {
+    Ok(app_core::clear_push_registration()?)
+}
+
+pub fn set_quic_suspended(suspended: bool) -> Result<()> {
+    Ok(app_core::set_quic_suspended(suspended)?)
+}
+
+pub fn push_synced() -> bool {
+    app_core::push_synced()
 }

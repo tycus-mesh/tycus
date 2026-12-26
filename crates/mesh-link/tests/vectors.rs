@@ -12,19 +12,23 @@
 //! valid frame giving its fields. Kinds:
 //!
 //! - `frame`: a valid frame; decoding and re-encoding gives the same bytes;
-//! - `sealed`: a frame followed by its 8-byte tag under `key`;
+//! - `sealed`: a frame sealed with v2 SIV encryption + 8-byte tag under `key`;
 //! - `bad-frame`: must be refused by the decoder;
-//! - `bad-seal`: must be refused by the tag check under `key` (a Reply
-//!   under its message-specific reply key);
+//! - `bad-seal`: must be refused by the v2 SIV decrypt/tag check under `key`
+//!   (a Reply under its message-specific reply key);
 //! - `pair-key`: alice's and bob's X25519 public keys and their pair key
 //!   under `key`, from the seeds in mesh-core's vectors;
-//! - `reply`: Reply frames from bob (0002) to alice (0001), sealed with
-//!   the reply key for the ASCII message "hello" (Probe and Pong use the pair key).
+//! - `reply`: Reply frames from bob (0002) to alice (0001), SIV-encrypted
+//!   under `key` and authenticated with the reply key for the ASCII message
+//!   "hello" (Probe and Pong authenticate with the pair key).
 
 use std::fmt::Write as _;
 
 use ed25519_dalek::SigningKey;
-use mesh_link::auth::{LinkKey, MessageDigest, TagLen, open, seal};
+use mesh_link::auth::{
+    LinkKey, MessageDigest, TagLen, decrypt_unverified, open, open_with, seal, seal_with,
+    verify_tag,
+};
 use mesh_link::pairkey::{node_id, pair_key, secret, x25519_public};
 use mesh_link::{
     DatagramCodec, Frame, HopReply, LORA_CAPS, LinkCaps, LinkCodec, PONG_BYTE, PROBE_BYTE, Push,
@@ -270,8 +274,9 @@ fn frames() -> Vec<(&'static str, Frame)> {
 }
 
 fn bad_frames() -> Vec<(&'static str, Vec<u8>)> {
+    let ver = mesh_link::VERSION << 4;
     let data = |idx: u8, total: u8, left: u8, nrx: u8, tail: &[u8]| {
-        let mut v = vec![0x11, 0, 1, 0, 7, 0, 0, idx, total, left, nrx];
+        let mut v = vec![ver | 1, 0, 1, 0, 7, 0, 0, idx, total, left, nrx];
         v.extend_from_slice(tail);
         v
     };
@@ -281,26 +286,30 @@ fn bad_frames() -> Vec<(&'static str, Vec<u8>)> {
         v
     };
     let nack_raw = |total: u8, bits: &[u8]| {
-        let mut v = vec![0x13, 0, 2, 0, 1, 0, 7, 0, 0, total];
+        let mut v = vec![ver | 3, 0, 2, 0, 1, 0, 7, 0, 0, total];
         v.extend_from_slice(bits);
         v
     };
     vec![
         ("empty", vec![]),
         ("version-0", vec![0x02, 0, 2, 0, 1, 0, 7, 0, 0]),
-        ("version-2", vec![0x22, 0, 2, 0, 1, 0, 7, 0, 0]),
-        ("type-0", vec![0x10, 0, 2, 0, 1, 0, 7, 0, 0]),
-        ("legacy-reply", vec![0x14, 0, 2, 0, 1, 0, 7, 0, 0, 2]),
-        ("probe-short", vec![0x15, 0, 1, 0, 2, 0, 7, 0]),
-        ("pong-long", vec![0x16, 0, 2, 0, 1, 0, 7, 0, 0, 0]),
-        ("data-short-header", vec![0x11, 0, 1, 0, 7, 0, 0, 0, 1, 0]),
+        ("version-1", vec![0x12, 0, 2, 0, 1, 0, 7, 0, 0]),
+        ("version-3", vec![0x32, 0, 2, 0, 1, 0, 7, 0, 0]),
+        ("type-0", vec![ver, 0, 2, 0, 1, 0, 7, 0, 0]),
+        ("legacy-reply", vec![ver | 4, 0, 2, 0, 1, 0, 7, 0, 0, 2]),
+        ("probe-short", vec![PROBE_BYTE, 0, 1, 0, 2, 0, 7, 0]),
+        ("pong-long", vec![PONG_BYTE, 0, 2, 0, 1, 0, 7, 0, 0, 0]),
+        (
+            "data-short-header",
+            vec![ver | 1, 0, 1, 0, 7, 0, 0, 0, 1, 0],
+        ),
         ("data-total-0", data(0, 0, 0, 0, b"x")),
         ("data-idx-past-total", data(3, 3, 0, 0, b"x")),
         ("data-left-past-total", data(0, 3, 3, 0, b"x")),
         ("data-receiver-list-cut", data(0, 1, 0, 2, &[0, 2, 0])),
-        ("ack-short", vec![0x12, 0, 2, 0, 1, 0, 7, 0]),
-        ("ack-long", vec![0x12, 0, 2, 0, 1, 0, 7, 0, 0, 0]),
-        ("nack-no-total", vec![0x13, 0, 2, 0, 1, 0, 7, 0, 0]),
+        ("ack-short", vec![ver | 2, 0, 2, 0, 1, 0, 7, 0]),
+        ("ack-long", vec![ver | 2, 0, 2, 0, 1, 0, 7, 0, 0, 0]),
+        ("nack-no-total", vec![ver | 3, 0, 2, 0, 1, 0, 7, 0, 0]),
         ("nack-total-0", nack_raw(0, &[])),
         ("nack-bitmap-short", nack_raw(9, &[0x01])),
         ("nack-bitmap-long", nack_raw(3, &[0x01, 0x00])),
@@ -330,7 +339,7 @@ fn generate() -> String {
     }
     let _ = writeln!(
         out,
-        "\n# Frames with their tag: HMAC-SHA256(key, frame)[..8]."
+        "\n# Frames sealed with v2 SIV: ChaCha20(enc_key(key), nonce(tag)) || tag where tag = HMAC-SHA256(key, frame)[..8]."
     );
     for (name, f) in frames().into_iter().take(5) {
         let _ = writeln!(
@@ -365,24 +374,28 @@ fn generate() -> String {
     let _ = writeln!(out, "pair-key alice-bob {}", hex(&alice_bob("alice").0));
     let _ = writeln!(
         out,
-        "\n# Replies from bob (0002) to alice (0001), Reply key for message 68656c6c6f; Probe and Pong use the pair key."
+        "\n# Replies from bob (0002) to alice (0001), SIV-encrypted under `key`; Reply authenticates with the reply key for message 68656c6c6f, Probe and Pong with the pair key."
     );
     let pair = alice_bob("bob");
     let reply_key = MessageDigest::of(b"hello").reply_key(&pair);
     for (name, f) in replies() {
-        let key = if matches!(f, Frame::Reply { .. }) {
+        let auth_key = if matches!(f, Frame::Reply { .. }) {
             &reply_key
         } else {
             &pair
         };
         let _ = writeln!(out, "# {}", describe(&f));
-        let _ = writeln!(out, "reply {name} {}", hex(&seal(key, TAG_LEN, f.encode())));
+        let _ = writeln!(
+            out,
+            "reply {name} {}",
+            hex(&seal_with(&key, auth_key, TAG_LEN, f.encode()))
+        );
     }
     let _ = writeln!(out, "\n# Refused by the decoder.");
     for (name, b) in bad_frames() {
         let _ = writeln!(out, "bad-frame {name} {}", hex(&b));
     }
-    let _ = writeln!(out, "\n# Refused by the tag check.");
+    let _ = writeln!(out, "\n# Refused by the v2 SIV decrypt / tag check.");
     let good = seal(&key, TAG_LEN, frames()[3].1.encode());
     let mut tag_bit = good.clone();
     *tag_bit.last_mut().unwrap() ^= 0x01;
@@ -398,6 +411,15 @@ fn generate() -> String {
         (
             "reply-under-the-link-key",
             seal(&key, TAG_LEN, replies()[0].1.encode()),
+        ),
+        (
+            "reply-wrong-medium-key",
+            seal_with(
+                &LinkKey([0xff; 32]),
+                &reply_key,
+                TAG_LEN,
+                replies()[0].1.encode(),
+            ),
         ),
     ] {
         let _ = writeln!(out, "bad-seal {name} {}", hex(&b));
@@ -461,7 +483,7 @@ fn every_vector_behaves_as_its_kind_says() {
             "sealed" => {
                 assert!(bytes.len() <= LORA_CAPS.mtu, "{name} fits a LoRa frame");
                 let frame = open(key, TAG_LEN, &bytes).unwrap_or_else(|| panic!("{name}: tag"));
-                let f = Frame::decode(frame).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let f = Frame::decode(&frame).unwrap_or_else(|e| panic!("{name}: {e}"));
                 if name.starts_with("msg")
                     && let Frame::Data {
                         src,
@@ -485,12 +507,14 @@ fn every_vector_behaves_as_its_kind_says() {
                 counts[2] += 1;
             }
             "bad-seal" => {
-                let under = match bytes.first().copied() {
-                    Some(REPLY_BYTE) => &reply_key,
-                    Some(PROBE_BYTE | PONG_BYTE) => &pair,
-                    _ => key,
-                };
-                assert!(open(under, TAG_LEN, &bytes).is_none(), "{name} verified");
+                if let Some((plain, tag)) = decrypt_unverified(key, TAG_LEN, &bytes) {
+                    let under = match plain.first().copied() {
+                        Some(REPLY_BYTE) => &reply_key,
+                        Some(PROBE_BYTE | PONG_BYTE) => &pair,
+                        _ => key,
+                    };
+                    assert!(!verify_tag(under, TAG_LEN, &plain, tag), "{name} verified");
+                }
                 counts[3] += 1;
             }
             "pair-key" => {
@@ -505,18 +529,28 @@ fn every_vector_behaves_as_its_kind_says() {
                 counts[4] += 1;
             }
             "reply" => {
+                assert!(open(key, TAG_LEN, &bytes).is_none(), "{name}: link key");
+                let (plain, tag) =
+                    decrypt_unverified(key, TAG_LEN, &bytes).unwrap_or_else(|| panic!("{name}"));
                 assert!(
-                    matches!(bytes[0], REPLY_BYTE | PROBE_BYTE | PONG_BYTE),
+                    matches!(
+                        plain.first().copied(),
+                        Some(REPLY_BYTE | PROBE_BYTE | PONG_BYTE)
+                    ),
                     "{name}"
                 );
-                assert!(open(key, TAG_LEN, &bytes).is_none(), "{name}: link key");
-                let under = if bytes[0] == REPLY_BYTE {
+                let under = if plain[0] == REPLY_BYTE {
                     &reply_key
                 } else {
                     &pair
                 };
-                let frame = open(under, TAG_LEN, &bytes).unwrap_or_else(|| panic!("{name}"));
-                let f = Frame::decode(frame).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert!(verify_tag(under, TAG_LEN, &plain, tag), "{name}: verify");
+                assert_eq!(
+                    open_with(key, under, TAG_LEN, &bytes),
+                    Some(plain.clone()),
+                    "{name}: open_with"
+                );
+                let f = Frame::decode(&plain).unwrap_or_else(|e| panic!("{name}: {e}"));
                 assert!(
                     matches!(
                         f,
@@ -530,6 +564,6 @@ fn every_vector_behaves_as_its_kind_says() {
             k => panic!("unknown kind {k}"),
         }
     }
-    assert_eq!(counts, [7 + 5, 5 + 2 + 3, 20 + 5, 6, 3, 5]);
+    assert_eq!(counts, [7 + 5, 5 + 2 + 3, 21 + 5, 7, 3, 5]);
     assert_eq!(whole, [message(324), message(600)]);
 }

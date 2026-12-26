@@ -52,4 +52,12 @@ fn embedded_node_enrolls_and_receives_without_a_socket() {
     // A second connection is another application's view of the same node.
     let mut other = bob.connect("other").unwrap();
     assert!(other.next(Duration::ZERO).unwrap().is_none());
+
+    // After shutdown, new connections fail fast with "node stopped".
+    bob.shutdown().unwrap();
+    let err = bob
+        .connect("after-stop")
+        .err()
+        .expect("must fail after stop");
+    assert!(err.to_string().contains("node stopped"), "{err:#}");
 }

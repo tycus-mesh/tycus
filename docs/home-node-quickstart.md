@@ -39,7 +39,7 @@ Open `/var/lib/tycus-node/node.conf` and add:
    mailbox 268435456
    mailbox_blobs 536870912
    ```
-   *(256 MiB message log cap — 64 MiB per group, up to 4 groups — and 512 MiB encrypted media blob cap. Adjust to taste.)*
+   *(256 MiB message log cap — 1 MiB per group, up to 256 groups; e.g. `mailbox 536870912` for 512 MiB / 512 groups — and 512 MiB encrypted media blob cap. Enrolled devices can create conversations immediately with no per-group config. Adjust to taste.)*
 
 ## 4. Open **both** UDP ports in your firewall / NAT
 
@@ -52,7 +52,7 @@ Forward / allow both UDP ports to your node host.
 
 ### If you allow it from the open internet
 
-Your node accepts links from any node, so the number of connections it will take in at once (eight by default) is also the number an outsider can occupy. If a handful of addresses each open a connection and leave it half-open, your phones cannot reconnect and photos and voice notes stall until those connections give up: each one takes a slot while it is being introduced, and every media transfer opens its own connection. The node itself keeps working, and links already up stay up while they keep talking. This comes from being reachable on UDP, not from your setup.
+Your node accepts links from any node, so the number of connections it will take in at once (32 by default) is also the number an outsider can occupy. If a handful of addresses each open a connection and leave it half-open, your phones cannot reconnect and new media blob connections stall until those connections give up: each new connection takes a slot while it is being introduced (each device pools one `msg-blob/1` connection per active mailbox rather than opening a new connection per transfer). The node itself keeps working, and links and pooled blob connections already up stay up while they keep talking. This comes from being reachable on UDP, not from your setup.
 
 - **Open only what you need.** Phones on the same LAN, or a network you control over WireGuard or Tailscale, reach the node without `7001/udp` facing the whole internet. Point `public` at that address.
 - **Watch for it.** When it refuses a connection your node writes about one line a second to stderr, leading with your `NODE_NAME`, and the words say what happened to *that* peer:
@@ -91,17 +91,7 @@ In the Tycus iOS app, tap **Paste invitation** (or scan a QR code) on the *Join 
 
 > **LAN testing on iOS:** If your `public` address is a local LAN IP (e.g. `192.168.x.x`), allow iOS's **Local Network** permission prompt when Tycus dials your node; denying it causes QUIC connection failures.
 
-## 7. Approve each new conversation on the mailbox
-
-By design (`spec/mailbox.md` §3), a mailbox only stores logs for group tags explicitly approved by its operator — an empty allowlist admits no groups.
-
-1. Create a conversation in the Tycus app.
-2. Open the conversation → **Members** → **Mailboxes** and copy the conversation's 32-hex-digit group tag.
-3. Add it to `/var/lib/tycus-node/node.conf`:
-   ```text
-   mailbox_allow <32-hex-digit-group-tag>
-   ```
-4. Restart `node run`, then trigger a mailbox sync (or create a conversation invite) in the app. Once accepted, messages get stored acks and photos/videos/voice notes unlock.
+Once enrolled, any conversation you create automatically uses your home node's mailbox (up to its configured `mailbox` capacity) for offline catch-up and media attachments — no per-conversation server configuration is needed.
 
 ## Backups & uninstalling on iOS
 

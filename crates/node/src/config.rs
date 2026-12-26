@@ -10,8 +10,8 @@
 //!                             # <binding>`: one the embedding application supplies,
 //!                             # spec/app.md §8, the binding saying which device; no two
 //!                             # share one): its transmit power (dBm), its address on the
-//!                             # medium (default: derived from the node id, spec/link.md),
-//!                             # and the medium it is on, whose radio parameters it uses
+//!                             # medium (default: random ephemeral address per fresh start,
+//!                             # spec/link.md), and the medium it is on, whose radio parameters it uses
 //!                             # (`node medium`, or from enrollment) but for those it
 //!                             # overrides (`freq bw sf cr duty`, in that order,
 //!                             # spec/enroll.md §4); `off`: kept, not running
@@ -36,19 +36,18 @@
 //! max_inbox_rows 4096         # unacknowledged rows per application
 //! unicast_receiver chat       # the application unicast goes to (none: dropped, spec/app.md §3)
 //! max_outbox 16777216         # pending bytes per peer (then failed hops and replay)
-//! max_trees 256               # group trees this node will hold
-//! max_branches 64             # trees one neighbor may hold a branch in
+//! max_trees 2048              # group trees this node will hold
+//! max_branches 512            # trees one neighbor may hold a branch in
 //! sweep 60                    # housekeeping interval (s)
-//! max_control_rows 512        # pending join/prune groups per peer (soft state)
-//! control_per_min 60          # joins, prunes and seqno requests taken per neighbor per minute
+//! max_control_rows 4096       # pending join/prune groups per peer (soft state)
+//! control_per_min 300         # joins, prunes and seqno requests taken per neighbor per minute
 //! revoke_per_min 60           # revocations taken per neighbor per minute (reserved)
 //! db /tmp/msg-node/node.db     # node database elsewhere (default <dir>/node.db)
 //! storage_reserve 1048576     # free bytes kept where the database lives (then BUSY)
 //! max_pending_steps 64        # steps applied but not yet durable (then inputs wait)
 //! max_pending_bytes 262144    # their estimated rows, likewise
 //! timer_probe 0               # ms: measure timer lateness on this host (0 = off)
-//! mailbox 1073741824          # serve groups as a mailbox (spec/mailbox.md), holding at most this many payload bytes in all, 64 MiB charged per group
-//! mailbox_allow <32 hex chars group tag>  # permit a new mailbox subscription for this group (repeatable)
+//! mailbox 268435456           # serve groups as a mailbox (spec/mailbox.md), holding at most this many payload bytes in all, 1 MiB charged per group
 //! mailbox_blobs 5368709120    # serve encrypted media blobs over msg-blob/1 (spec/media.md), holding at most this many ciphertext bytes in all (requires `mailbox`)
 //! mailbox_blobs_dir /var/lib/tycus/blobs  # blob store directory (default <dir>/blobs; requires `mailbox_blobs`)
 //! ```
@@ -88,12 +87,11 @@
 //! changed, come with the first format change that needs one
 //! (results/migrations.md §5).
 
-use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use mesh_core::{CapPolicy, Config, Forwarding, GroupTag, Host};
+use mesh_core::{CapPolicy, Config, Forwarding, Host};
 pub use mesh_link::{InterfaceId, LinkId, PeerId};
 
 /// The `node.conf` format this build writes and reads.
@@ -166,7 +164,7 @@ pub struct QuicInterface {
 /// One of the node's LoRa interfaces: an RNode, on one
 /// radio medium (spec/link.md), as its line says. Its radio parameters are
 /// the medium's (spec/enroll.md §4), held in the store, but for those its
-/// line overrides: they, its address when derived, and its default cost
+/// line overrides: they, its address when ephemeral, and its default cost
 /// are resolved at start ([`NodeConfig::resolve_lora`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoraInterface {
@@ -176,8 +174,8 @@ pub struct LoraInterface {
     /// Its transmit power, dBm: a legal choice for the device and its
     /// antenna (checked with [`rnode::RadioConfig::validate`]).
     pub txp: u8,
-    /// Its address on its medium, set by hand; by default the one derived
-    /// from the node id ([`derived_addr`]).
+    /// Its address on its medium, set by hand; by default a uniformly random
+    /// ephemeral address chosen on each fresh start ([`random_free_addr`]).
     pub addr: Option<mesh_link::Addr>,
     /// The medium it is on (`node medium`, or from enrollment).
     pub medium: String,
@@ -250,9 +248,8 @@ impl std::fmt::Display for LoraDevice {
     }
 }
 
-/// A LoRa interface's settings, resolved at start from its line, the
-/// medium it names and the node id ([`NodeConfig::resolve_lora`]). Zeroizes
-/// `key` on drop.
+/// A LoRa interface's settings, resolved at start from its line and the
+/// medium it names ([`NodeConfig::resolve_lora`]). Zeroizes `key` on drop.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoraSettings {
     /// Its radio parameters (the medium's, but for the line's overrides)
@@ -261,7 +258,7 @@ pub struct LoraSettings {
     /// Its duty cycle: the fraction of time the transmitter may be on,
     /// above 0 and at most 1 (`lora::Profile::duty_cycle`).
     pub duty: f64,
-    /// Its address on the medium: set by hand or derived.
+    /// Its address on the medium: set by hand or ephemeral random.
     pub addr: mesh_link::Addr,
     /// Its cost as a path to a neighbor.
     pub cost: u32,
@@ -276,10 +273,31 @@ impl Drop for LoraSettings {
     }
 }
 
-/// The address derived from node id `node`: its last 2 bytes, as a
-/// big-endian integer (spec/link.md, Conventions).
-pub fn derived_addr(node: &[u8; 16]) -> mesh_link::Addr {
-    u16::from_be_bytes([node[14], node[15]])
+/// Choose a uniformly random 2-byte address not in `used`
+/// (spec/link.md, Conventions).
+pub fn random_free_addr(used: &[mesh_link::Addr]) -> Result<mesh_link::Addr> {
+    if used.len() < 32_768 {
+        loop {
+            let a = rand::random::<mesh_link::Addr>();
+            if !used.contains(&a) {
+                return Ok(a);
+            }
+        }
+    }
+    let mut seen = vec![false; 65_536];
+    for &a in used {
+        seen[usize::from(a)] = true;
+    }
+    let free: Vec<mesh_link::Addr> = seen
+        .iter()
+        .enumerate()
+        .filter_map(|(a, &is_used)| (!is_used).then_some(a as mesh_link::Addr))
+        .collect();
+    ensure!(
+        !free.is_empty(),
+        "all 65536 addresses on this medium are in use"
+    );
+    Ok(free[rand::random_range(0..free.len())])
 }
 
 /// The ms on air of one full 255 B frame at these settings, rounded up:
@@ -301,10 +319,10 @@ pub fn airtime_cost(radio: &rnode::RadioConfig) -> u32 {
 const MAX_TXP: u8 = 37;
 
 impl LoraInterface {
-    /// Its settings on medium `m` (the one it names), for node `node`: the
-    /// medium's parameters with its overrides in place, within the
-    /// enrollment ranges (spec/enroll.md §4).
-    fn resolve(&self, m: &crate::invite::Medium, node: &[u8; 16]) -> Result<LoraSettings> {
+    /// Its settings on medium `m` (the one it names) at `addr`: the medium's
+    /// parameters with its overrides in place, within the enrollment ranges
+    /// (spec/enroll.md §4).
+    fn resolve(&self, m: &crate::invite::Medium, addr: mesh_link::Addr) -> Result<LoraSettings> {
         let params = self.overrides.apply(&m.radio);
         let at = || format!("interface {} on medium {}", self.id, m.name);
         params.validate().with_context(at)?;
@@ -313,7 +331,7 @@ impl LoraInterface {
         Ok(LoraSettings {
             radio,
             duty: params.duty_fraction(),
-            addr: self.addr.unwrap_or_else(|| derived_addr(node)),
+            addr,
             cost: self.cost.unwrap_or_else(|| airtime_cost(&radio)),
             key: m.key,
         })
@@ -404,7 +422,7 @@ pub const MAX_MEDIUM_NAME: usize = 255;
 /// A mailbox group's log holds at most this many payload bytes, and each
 /// group served is charged this much of the mailbox's total
 /// (spec/mailbox.md §3–4).
-pub const MAILBOX_GROUP_BYTES: u64 = 64 << 20;
+pub const MAILBOX_GROUP_BYTES: u64 = 1 << 20;
 
 /// Minimum bytes charged per stored mailbox blob against `mailbox_blobs`
 /// and staging free-space accounting (spec/media.md §5), matching filesystem
@@ -482,9 +500,6 @@ pub struct NodeConfig {
     /// payload bytes its logs may hold in all, set by the operator. Each
     /// group served is charged [`MAILBOX_GROUP_BYTES`] of it.
     pub mailbox: Option<u64>,
-    /// Group tags approved by the operator for new mailbox subscriptions.
-    /// Existing subscriptions survive a configuration change or upgrade.
-    pub mailbox_allow: BTreeSet<GroupTag>,
     /// Encrypted media blob storage on this mailbox (spec/media.md §5):
     /// total ciphertext bytes across all served groups. Requires `mailbox`.
     pub mailbox_blobs: Option<u64>,
@@ -546,19 +561,35 @@ impl NodeConfig {
     }
 
     /// Each LoRa interface's settings, in configuration order, off or
-    /// not, for node `node` holding media `held`: the medium it names must
-    /// be held (created with `node medium`, or received on enrollment),
-    /// and no two interfaces on one medium may share an address once
-    /// derived ones are known (spec/link.md, Conventions), whatever their
-    /// overrides.
-    pub fn resolve_lora(
-        &self,
-        held: &[crate::invite::Medium],
-        node: &[u8; 16],
-    ) -> Result<Vec<LoraSettings>> {
+    /// not, holding media `held`: the medium it names must be held (created
+    /// with `node medium`, or received on enrollment), and no two interfaces
+    /// on one medium may share an address (spec/link.md, Conventions),
+    /// whatever their overrides. Interfaces without an explicit `addr` draw a
+    /// uniformly random address avoiding all other local interfaces on the
+    /// same medium.
+    pub fn resolve_lora(&self, held: &[crate::invite::Medium]) -> Result<Vec<LoraSettings>> {
         let lora: Vec<&LoraInterface> = self.lora_interfaces().collect();
-        let mut out: Vec<LoraSettings> = Vec::new();
+        // Pre-populate all explicit addresses per medium so ephemeral draws
+        // can never collide with an explicit address listed later in the file.
+        let mut used_by_medium: std::collections::BTreeMap<&str, Vec<mesh_link::Addr>> =
+            std::collections::BTreeMap::new();
         for (k, l) in lora.iter().enumerate() {
+            if let Some(a) = l.addr {
+                if let Some(j) =
+                    (0..k).find(|&j| lora[j].medium == l.medium && lora[j].addr == Some(a))
+                {
+                    bail!(
+                        "interfaces {} and {} share address {a} on medium {}",
+                        lora[j].id,
+                        l.id,
+                        l.medium
+                    );
+                }
+                used_by_medium.entry(&l.medium).or_default().push(a);
+            }
+        }
+        let mut out: Vec<LoraSettings> = Vec::with_capacity(lora.len());
+        for l in &lora {
             let Some(m) = held.iter().find(|m| m.name == l.medium) else {
                 bail!(
                     "interface {} is on radio medium {:?}, which this node doesn't hold \
@@ -567,19 +598,16 @@ impl NodeConfig {
                     l.medium
                 );
             };
-            let s = l.resolve(m, node)?;
-            let shared = |j: usize| lora[j].medium == l.medium && out[j].addr == s.addr;
-            if let Some(j) = (0..k).find(|&j| shared(j)) {
-                bail!(
-                    "interfaces {} and {} share address {} on medium {} (one derived from \
-                     the node id): set another addr on one",
-                    lora[j].id,
-                    l.id,
-                    s.addr,
-                    l.medium
-                );
-            }
-            out.push(s);
+            let addr = match l.addr {
+                Some(a) => a,
+                None => {
+                    let used = used_by_medium.entry(&l.medium).or_default();
+                    let a = random_free_addr(used)?;
+                    used.push(a);
+                    a
+                }
+            };
+            out.push(l.resolve(m, addr)?);
         }
         Ok(out)
     }
@@ -615,11 +643,10 @@ impl NodeConfig {
         let mut sweep_s = 60;
         let mut enroll = None;
         let mut max_control_rows = None;
-        let mut control_per_min: f64 = 60.0;
+        let mut control_per_min: f64 = 300.0;
         let mut revoke_per_min: f64 = 60.0;
         let mut db = None;
         let mut mailbox = None;
-        let mut mailbox_allow = BTreeSet::new();
         let mut mailbox_blobs = None;
         let mut mailbox_blobs_dir = None;
         let mut services: Vec<String> = Vec::new();
@@ -848,7 +875,9 @@ impl NodeConfig {
                     mailbox = Some(total);
                 }
                 ["mailbox_allow", tag] => {
-                    mailbox_allow.insert(GroupTag(unhex16(tag).with_context(err)?));
+                    // Legacy option retained as a no-op so existing node.conf
+                    // files continue to start cleanly on upgrade.
+                    let _ = unhex16(tag).with_context(err)?;
                 }
                 ["mailbox_blobs", v] => {
                     let total: u64 = v.parse().with_context(err)?;
@@ -985,26 +1014,17 @@ impl NodeConfig {
                     l.id,
                     l.medium
                 );
-                // Addresses set by hand are checked here, derived ones at
-                // start ([`NodeConfig::resolve_lora`]). Two derived ones
-                // would be the same, so at most one interface on a medium
-                // leaves addr out (spec/link.md, Conventions).
-                match (m.addr, l.addr) {
-                    (Some(a), Some(b)) => ensure!(
+                // Explicit addresses are checked here; unconfigured interfaces
+                // draw collision-free random ephemeral addresses on fresh start
+                // (spec/link.md, Conventions).
+                if let (Some(a), Some(b)) = (m.addr, l.addr) {
+                    ensure!(
                         a != b,
                         "interfaces {} and {} share address {a} on medium {}",
                         m.id,
                         l.id,
                         l.medium
-                    ),
-                    (None, None) => bail!(
-                        "interfaces {} and {} are both on medium {} with no addr: their \
-                         derived addresses would be the same, so set addr on at least one",
-                        m.id,
-                        l.id,
-                        l.medium
-                    ),
-                    _ => {}
+                    );
                 }
             }
         }
@@ -1050,11 +1070,13 @@ impl NodeConfig {
             mesh_core::config::MIN_ANNOUNCE_S
         );
         // What this node announces must fit one announce (spec/net.md,
-        // Announce, "Size").
+        // Announce, "Size"). Non-origination gateways also carry a 70-byte
+        // compact MAY_GATEWAY credential, enforced once enrollment is known.
         let len = mesh_core::msg::Announce {
             seq: 0,
             addr: public.clone(),
             services: services.clone(),
+            gateway_cred: None,
             metric: 0,
         }
         .message_len()?;
@@ -1063,10 +1085,6 @@ impl NodeConfig {
             "the services and public address make a {len}-byte announce, above {} \
              (spec/net.md, Announce): offer fewer or shorter services",
             mesh_core::msg::MAX_ANNOUNCE_LEN
-        );
-        ensure!(
-            mailbox_allow.is_empty() || mailbox.is_some(),
-            "mailbox_allow requires mailbox to be configured"
         );
         ensure!(
             mailbox_blobs.is_none() || mailbox.is_some(),
@@ -1104,7 +1122,6 @@ impl NodeConfig {
             max_pending_bytes,
             timer_probe_ms,
             mailbox,
-            mailbox_allow,
             mailbox_blobs,
             mailbox_blobs_dir,
             services,
@@ -1202,9 +1219,6 @@ impl NodeConfig {
         );
         if let Some(m) = self.mailbox {
             s += &format!("mailbox {m}\n");
-        }
-        for tag in &self.mailbox_allow {
-            s += &format!("mailbox_allow {}\n", hex(&tag.0));
         }
         if let Some(b) = self.mailbox_blobs {
             s += &format!("mailbox_blobs {b}\n");
@@ -1405,14 +1419,15 @@ peer b {} lan b.example:7001
     fn the_mailbox_line_switches_it_on() {
         let base = "name a\ninterface lan quic 127.0.0.1:1\n";
         assert_eq!(NodeConfig::parse(base).unwrap().mailbox, None);
-        let c = NodeConfig::parse(&format!("{base}mailbox 67108864\n")).unwrap();
+        let c = NodeConfig::parse(&format!("{base}mailbox {MAILBOX_GROUP_BYTES}\n")).unwrap();
         assert_eq!(c.mailbox, Some(MAILBOX_GROUP_BYTES));
         assert_eq!(NodeConfig::parse(&c.render()).unwrap().mailbox, c.mailbox);
+        let below_min = format!("mailbox {}", MAILBOX_GROUP_BYTES - 1);
         for bad in [
             "mailbox",
             "mailbox x",
             "mailbox 9 group 100",
-            "mailbox 67108863",
+            below_min.as_str(),
         ] {
             assert!(
                 NodeConfig::parse(&format!("{base}{bad}\n")).is_err(),
@@ -1422,28 +1437,27 @@ peer b {} lan b.example:7001
     }
 
     #[test]
-    fn new_mailbox_groups_require_explicit_tags() {
+    fn legacy_mailbox_allow_lines_are_ignored_on_parse_and_omitted_on_render() {
         let base = "name a\ninterface lan quic 127.0.0.1:1\n";
-        let mailbox = "mailbox 67108864\n";
+        let mailbox = format!("mailbox {MAILBOX_GROUP_BYTES}\n");
         let first = "abcdefabcdefabcdefabcdefabcdefab";
         let second = "00000000000000000000000000000002";
-        let bare = NodeConfig::parse(&format!("{base}{mailbox}")).unwrap();
-        assert!(bare.mailbox_allow.is_empty());
         let c = NodeConfig::parse(&format!(
             "{base}mailbox_allow {first}\n{mailbox}mailbox_allow {second}\nmailbox_allow {}\n",
             first.to_uppercase()
         ))
         .unwrap();
-        let expected = BTreeSet::from([
-            GroupTag(unhex16(first).unwrap()),
-            GroupTag(unhex16(second).unwrap()),
-        ]);
-        assert_eq!(c.mailbox_allow, expected);
+        assert_eq!(c.mailbox, Some(MAILBOX_GROUP_BYTES));
+        let rendered = c.render();
+        assert!(!rendered.contains("mailbox_allow"));
+        assert_eq!(NodeConfig::parse(&rendered).unwrap().mailbox, c.mailbox);
+        // Legacy line without `mailbox` is also tolerated so upgrades never fail.
         assert_eq!(
-            NodeConfig::parse(&c.render()).unwrap().mailbox_allow,
-            expected
+            NodeConfig::parse(&format!("{base}mailbox_allow {first}\n"))
+                .unwrap()
+                .mailbox,
+            None
         );
-        assert!(NodeConfig::parse(&format!("{base}mailbox_allow {first}\n")).is_err());
         for bad in [
             "*",
             "1234",
@@ -1465,7 +1479,7 @@ peer b {} lan b.example:7001
 
         // Order of mailbox and mailbox_blobs does not matter.
         let c = NodeConfig::parse(&format!(
-            "{base}mailbox_blobs 1048576\nmailbox_blobs_dir /tmp/blobs\nmailbox 67108864\n"
+            "{base}mailbox_blobs 1048576\nmailbox_blobs_dir /tmp/blobs\nmailbox 8388608\n"
         ))
         .unwrap();
         assert_eq!(c.mailbox_blobs, Some(1_048_576));
@@ -1478,13 +1492,13 @@ peer b {} lan b.example:7001
         assert_eq!(rt.mailbox_blobs_dir, c.mailbox_blobs_dir);
 
         for bad in [
-            "mailbox 67108864\nmailbox_blobs",
-            "mailbox 67108864\nmailbox_blobs 0",
-            "mailbox 67108864\nmailbox_blobs 16",
-            "mailbox 67108864\nmailbox_blobs 4095",
-            "mailbox 67108864\nmailbox_blobs x",
-            "mailbox 67108864\nmailbox_blobs_dir /tmp/blobs",
-            "mailbox 67108864\nmailbox_blobs 4096\nmailbox_blobs_dir relative/path",
+            "mailbox 8388608\nmailbox_blobs",
+            "mailbox 8388608\nmailbox_blobs 0",
+            "mailbox 8388608\nmailbox_blobs 16",
+            "mailbox 8388608\nmailbox_blobs 4095",
+            "mailbox 8388608\nmailbox_blobs x",
+            "mailbox 8388608\nmailbox_blobs_dir /tmp/blobs",
+            "mailbox 8388608\nmailbox_blobs 4096\nmailbox_blobs_dir relative/path",
         ] {
             assert!(
                 NodeConfig::parse(&format!("{base}{bad}\n")).is_err(),
@@ -1590,9 +1604,6 @@ peer b {} lan b.example:7001
         }
     }
 
-    /// A node id ending in 0x1234.
-    const NODE: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0x12, 0x34];
-
     #[test]
     #[cfg_attr(
         not(feature = "serial"),
@@ -1618,10 +1629,7 @@ peer b {} lan b.example:7001
         // Resolved at start: the medium's parameters at the line's power;
         // the default cost is a full frame's airtime, SF9 at 125 kHz about
         // 1.3 s.
-        let s = c
-            .resolve_lora(&[medium("us"), medium("eu")], &NODE)
-            .unwrap()[0]
-            .clone();
+        let s = c.resolve_lora(&[medium("us"), medium("eu")]).unwrap()[0].clone();
         assert_eq!(
             s.radio,
             rnode::RadioConfig {
@@ -1636,24 +1644,27 @@ peer b {} lan b.example:7001
         assert_eq!(s.cost, airtime_cost(&s.radio));
         assert!((1200..1400).contains(&s.cost), "{}", s.cost);
         // A medium this node doesn't hold.
-        let e = format!("{:#}", c.resolve_lora(&[medium("us")], &NODE).unwrap_err());
+        let e = format!("{:#}", c.resolve_lora(&[medium("us")]).unwrap_err());
         assert!(
             e.contains("radio medium \"eu\", which this node doesn't hold"),
             "{e}"
         );
-        // Without addr: derived from the node id, its last 2 bytes.
+        // Without addr: draws a random ephemeral address instead of deriving
+        // from the node id.
         let c = NodeConfig::parse(&format!("{base}{}\n", LORA.replace(" addr 7", ""))).unwrap();
         assert_eq!(c.lora_interfaces().next().unwrap().addr, None);
         let r = c.render();
         assert!(r.contains("lora /dev/ttyACM0 txp 14 medium eu\n"), "{r}");
         assert_eq!(NodeConfig::parse(&r).unwrap().render(), r);
-        let s = c.resolve_lora(&[medium("eu")], &NODE).unwrap()[0].clone();
-        assert_eq!(s.addr, 0x1234);
-        assert_eq!(derived_addr(&NODE), 0x1234);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..8 {
+            seen.insert(c.resolve_lora(&[medium("eu")]).unwrap()[0].addr);
+        }
+        assert!(seen.len() > 1, "unconfigured addr should draw randomly");
         // An explicit cost is kept.
         let c = NodeConfig::parse(&format!("{base}{LORA} cost 900\n")).unwrap();
         assert_eq!(c.lora_interfaces().next().unwrap().cost, Some(900));
-        let s = c.resolve_lora(&[medium("eu")], &NODE).unwrap()[0].clone();
+        let s = c.resolve_lora(&[medium("eu")]).unwrap()[0].clone();
         assert_eq!(s.cost, 900);
         let r = c.render();
         assert!(r.contains("medium eu cost 900\n"), "{r}");
@@ -1699,7 +1710,7 @@ peer b {} lan b.example:7001
         let r = c.render();
         assert!(r.contains(&format!("{all} off hello 4\n")), "{r}");
         assert_eq!(NodeConfig::parse(&r).unwrap().render(), r);
-        let s = c.resolve_lora(&[medium("eu")], &NODE).unwrap()[0].clone();
+        let s = c.resolve_lora(&[medium("eu")]).unwrap()[0].clone();
         assert_eq!(
             (s.radio.frequency_hz, s.radio.bandwidth_hz),
             (915_000_000, 250_000)
@@ -1709,7 +1720,7 @@ peer b {} lan b.example:7001
         assert_eq!(s.cost, airtime_cost(&s.radio));
         // One override; the rest are the medium's.
         let c = NodeConfig::parse(&format!("{base}{app} sf 12\n")).unwrap();
-        let s = c.resolve_lora(&[medium("eu")], &NODE).unwrap()[0].clone();
+        let s = c.resolve_lora(&[medium("eu")]).unwrap()[0].clone();
         assert_eq!(
             (s.radio.frequency_hz, s.radio.spreading_factor, s.duty),
             (869_525_000, 12, 0.1)
@@ -1723,7 +1734,7 @@ peer b {} lan b.example:7001
         let e = err(&format!("{base}{app} duty 0.00001\n"));
         assert!(e.contains("at most four decimals"), "{e}");
         let c = NodeConfig::parse(&format!("{base}{app} sf 13\n")).unwrap();
-        let e = format!("{:#}", c.resolve_lora(&[medium("eu")], &NODE).unwrap_err());
+        let e = format!("{:#}", c.resolve_lora(&[medium("eu")]).unwrap_err());
         assert!(
             e.contains("interface phone on medium eu") && e.contains("spreading factor"),
             "{e}"
@@ -1822,9 +1833,17 @@ peer b {} lan b.example:7001
             e.contains("phone and stick have one binding, ble:6F1C"),
             "{e}"
         );
-        // Off or not, they share the medium's addresses.
-        let e = err(&format!("{base}{app}\n{}\n", usb.replace(" addr 9", "")));
-        assert!(e.contains("both on medium eu with no addr"), "{e}");
+        // Off or not, two explicit interfaces on one medium may not share an
+        // address; two ephemeral ones draw distinct addresses when resolved.
+        let e = err(&format!(
+            "{base}{}\n{usb}\n",
+            app.replace("medium eu", "addr 9 medium eu")
+        ));
+        assert!(e.contains("share address 9 on medium eu"), "{e}");
+        let c =
+            NodeConfig::parse(&format!("{base}{app}\n{}\n", usb.replace(" addr 9", ""))).unwrap();
+        let s = c.resolve_lora(&[medium("eu")]).unwrap();
+        assert_ne!(s[0].addr, s[1].addr);
         // A binding is required.
         let e = err(&format!("{base}interface phone lora app\n"));
         assert!(e.contains("interface lines are"), "{e}");
@@ -1890,26 +1909,33 @@ peer b {} lan b.example:7001
             two.replace(" off", " freq 915000000 off")
         ));
         assert!(e.contains("share address 7 on medium eu"), "{e}");
-        // Two interfaces on one medium without addr would derive the same
-        // one: at least one sets it by hand.
+        // Two interfaces on one medium without addr draw distinct ephemeral
+        // addresses avoiding collisions.
         let bare = |l: &str| l.replace(" addr 7", "");
-        let e = err(&format!("{base}{}\n{}\n", bare(LORA), bare(&two)));
-        assert!(
-            e.contains("radio and radio2 are both on medium eu with no addr"),
-            "{e}"
-        );
+        let c = NodeConfig::parse(&format!("{base}{}\n{}\n", bare(LORA), bare(&two))).unwrap();
+        for _ in 0..32 {
+            let s = c.resolve_lora(&[medium("eu")]).unwrap();
+            assert_ne!(s[0].addr, s[1].addr);
+        }
+        // One explicit and one ephemeral on the same medium: never collide,
+        // regardless of config order.
         let c = NodeConfig::parse(&format!("{base}{LORA}\n{}\n", bare(&two))).unwrap();
-        let s = c.resolve_lora(&[medium("eu")], &NODE).unwrap();
-        assert_eq!((s[0].addr, s[1].addr), (7, 0x1234));
-        // One set by hand to the derived one: refused at start.
+        for _ in 0..32 {
+            let s = c.resolve_lora(&[medium("eu")]).unwrap();
+            assert_eq!(s[0].addr, 7);
+            assert_ne!(s[1].addr, 7);
+        }
         let c = NodeConfig::parse(&format!(
             "{base}{}\n{}\n",
-            LORA.replace("addr 7", "addr 4660"),
-            bare(&two)
+            bare(LORA),
+            two.replace("addr 7", "addr 4660")
         ))
         .unwrap();
-        let e = format!("{:#}", c.resolve_lora(&[medium("eu")], &NODE).unwrap_err());
-        assert!(e.contains("share address 4660 on medium eu"), "{e}");
+        for _ in 0..32 {
+            let s = c.resolve_lora(&[medium("eu")]).unwrap();
+            assert_eq!(s[1].addr, 4660);
+            assert_ne!(s[0].addr, 4660);
+        }
         // Radio neighbors come from LinkHello, not peer lines.
         let e = err(&format!(
             "{base}{LORA}\npeer b {} radio 127.0.0.1:2\n",

@@ -26,6 +26,7 @@ Widget _harness(
   FakeFacade f,
   Widget child, {
   Future<void> Function(String text, Rect? origin, {String? subject})? onShare,
+  double? textScale,
 }) => ProviderScope(
   key: UniqueKey(),
   retry: (_, _) => null,
@@ -33,7 +34,16 @@ Widget _harness(
     facadeProvider.overrideWithValue(f),
     if (onShare != null) shareProvider.overrideWithValue(onShare),
   ],
-  child: MaterialApp(home: child),
+  child: MaterialApp(
+    home: child,
+    builder: textScale == null
+        ? null
+        : (context, inner) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: TextScaler.linear(textScale)),
+            child: inner!,
+          ),
+  ),
 );
 
 void main() {
@@ -215,6 +225,24 @@ void main() {
       await tester.pumpAndSettle();
       expect(f.calls.where((c) => c == 'networkInvite 86400 c1').length, 2);
 
+      // Selecting 7 days clears the old QR, updates expiry copy, and mints with 604800s.
+      await tester.ensureVisible(find.text('7 days'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('7 days'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('network invite qr')), findsNothing);
+      expect(f.calls, isNot(contains('networkInvite 604800 c1')));
+      expect(find.textContaining('Works for 7 days.'), findsOneWidget);
+
+      await tester.ensureVisible(
+        find.byKey(const Key('create network invite')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('create network invite')));
+      await tester.pumpAndSettle();
+      expect(f.calls.last, 'networkInvite 604800 c1');
+      expect(find.textContaining('Works for 7 days.'), findsOneWidget);
+
       // Drain the clipboard auto-clear timer before test teardown.
       await tester.pump(
         const Duration(seconds: inviteClipboardTtlSeconds + 5),
@@ -291,6 +319,12 @@ void main() {
       await tester.tap(find.byKey(const Key('share regenerate')));
       await tester.pumpAndSettle();
       expect(f.calls.where((c) => c == 'networkInvite 600 c1').length, 2);
+
+      // Change TTL to 7 days
+      await tester.tap(find.text('7 days'));
+      await tester.pumpAndSettle();
+      expect(f.calls, contains('networkInvite 604800 c1'));
+      expect(find.textContaining('Works for 7 days.'), findsOneWidget);
     },
   );
 
@@ -345,6 +379,48 @@ void main() {
       await tester.tap(find.text('Update credential'));
       await tester.pumpAndSettle();
       expect(f.calls, contains('reenroll msg1:downgrade'));
+    },
+  );
+
+  testWidgets(
+    'NetworkInviteScreen and ShareScreen TTL picker render cleanly at 320x568 with 1.5x text scale',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 568);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final f = FakeFacade()
+        ..statusValue = _status(canInvite: true)
+        ..convs = [
+          conv('c1', 'Neighborhood Emergency Preparedness Group', isAdmin: true),
+        ];
+
+      await tester.pumpWidget(
+        _harness(
+          f,
+          const NetworkInviteScreen(initialConvId: 'c1'),
+          textScale: 1.5,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('7 days'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.textContaining('Works for 7 days.'), findsOneWidget);
+
+      await tester.pumpWidget(
+        _harness(f, const ShareScreen(id: 'c1'), textScale: 1.5),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('New to network'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('7 days'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(f.calls, contains('networkInvite 604800 c1'));
     },
   );
 }

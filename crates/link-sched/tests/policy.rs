@@ -1785,3 +1785,41 @@ fn two_attempts_in_flight_to_one_neighbor_across_a_path_change() {
     assert_eq!(t.iter().map(|t| t.entry).collect::<Vec<_>>(), vec![a2]);
     s.check_consistent();
 }
+
+#[test]
+fn capped_datagram_poll_and_next_try_hold_one_per_peer_under_stream_concurrency() {
+    let mut s = sched(Config {
+        concurrency: 8,
+        ..cfg()
+    });
+    // Peer 10 (link 0) has two independent streams; peer 11 (link 1) has one.
+    queue(
+        &mut s,
+        vec![on(0, data(1, 1)), on(0, data(2, 2)), on(1, data(3, 3))],
+    );
+    // Capped at 1 (half-duplex radio): first transfer goes to peer 10.
+    let (first, others) = s.poll_one_with_peers_capped(T0, 1, any).unwrap();
+    assert_eq!((first.peer, sent(&first), others.len()), (10, 1, 0));
+
+    // Peer 10 still has an attempt awaiting its custody Reply, so capped=1
+    // skips peer 10 even though Config::concurrency == 8 and its 2nd stream is due.
+    assert_eq!(s.next_try_capped(1, up_to(0)), None);
+    assert!(s.poll_one_with_peers_capped(T0, 1, up_to(0)).is_none());
+
+    // Meanwhile, peer 11 has 0 in flight and can be dispatched immediately.
+    assert_eq!(s.next_try_capped(1, any), Some(T0));
+    let (second, others) = s.poll_one_with_peers_capped(T0, 1, any).unwrap();
+    assert_eq!((second.peer, sent(&second), others.len()), (11, 3, 0));
+
+    // With both peers awaiting replies, capped=1 reports no next try (no busy-spin),
+    // while uncapped stream polling would still see peer 10's 2nd stream.
+    assert_eq!(s.next_try_capped(1, any), None);
+    assert_eq!(s.next_try(up_to(0)), Some(T0));
+
+    // Once peer 10's Reply settles, its 2nd stream becomes eligible under capped=1.
+    reply(&mut s, &first, Reply::Accepted, T0);
+    assert_eq!(s.next_try_capped(1, up_to(0)), Some(T0));
+    let (third, _) = s.poll_one_with_peers_capped(T0, 1, up_to(0)).unwrap();
+    assert_eq!((third.peer, sent(&third)), (10, 2));
+    s.check_consistent();
+}

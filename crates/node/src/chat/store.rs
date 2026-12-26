@@ -34,7 +34,10 @@ use crate::migrate::{self, Step, Track};
 /// spec/mls.md §1).
 /// 26: `joins.group_full`, the admin's last answer (spec/mls.md §5, A full
 /// group).
-pub(super) const SCHEMA: u32 = 26;
+/// 27: `group_mailboxes.refused_full`, recording a mailbox dropped after
+/// `JoinRefused(full)` until dismissed or re-added.
+/// 28: emoji reactions (`reactions`, spec/mls.md §4).
+pub(super) const SCHEMA: u32 = 28;
 
 pub(super) const MAX_DROPPED_ROWS: usize = 256;
 const MAX_REASON_CHARS: usize = 256;
@@ -42,6 +45,9 @@ const MAX_REASON_CHARS: usize = 256;
 pub(super) const MAX_MIGRATIONS_PER_GROUP: usize = 8;
 /// Maximum `replaces_tag` chain depth walked when stitching history.
 pub(super) const MAX_REHOME_CHAIN: usize = 16;
+/// Maximum orphan reactions (whose target is not in `history`) retained per
+/// `(tag, reactor)` to bound storage against nonexistent targets (spec/mls.md §4).
+pub(super) const MAX_ORPHAN_REACTIONS_PER_SENDER: usize = 64;
 
 /// `chat.db`'s version track (`meta.schema`), migrated on open
 /// ([`crate::migrate`]).
@@ -102,6 +108,23 @@ pub const TRACK: Track = Track {
                 add_column_if_missing(tx, "joins", "group_full", "INTEGER NOT NULL DEFAULT 0")
             },
         },
+        Step {
+            from: 26,
+            to: 27,
+            run: |tx| {
+                add_column_if_missing(
+                    tx,
+                    "group_mailboxes",
+                    "refused_full",
+                    "INTEGER NOT NULL DEFAULT 0",
+                )
+            },
+        },
+        Step {
+            from: 27,
+            to: 28,
+            run: reactions_schema,
+        },
     ],
     read: |tx| {
         if !migrate::table_exists(tx, "meta")? {
@@ -112,6 +135,18 @@ pub const TRACK: Track = Track {
             .optional()?)
     },
 };
+
+/// 27 → 28: add `reactions` table for message emoji reactions (spec/mls.md §4).
+fn reactions_schema(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS reactions (
+             tag BLOB NOT NULL, target_src BLOB NOT NULL, target_msg_id BLOB NOT NULL,
+             reactor BLOB NOT NULL, version INTEGER NOT NULL, emoji TEXT NOT NULL,
+             at INTEGER NOT NULL,
+             PRIMARY KEY (tag, target_src, target_msg_id, reactor));",
+    )?;
+    Ok(())
+}
 
 /// Keep the newest insertions even if a wall clock has moved backwards.
 fn trim_dropped(conn: &Connection) -> Result<()> {
@@ -634,6 +669,7 @@ pub fn open_with_key(path: &Path, db_key: Option<&[u8; 32]>) -> Result<Connectio
              tag BLOB NOT NULL, node BLOB NOT NULL, version INTEGER NOT NULL,
              removed INTEGER NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0,
              added_after_seq INTEGER NOT NULL DEFAULT 0,
+             refused_full INTEGER NOT NULL DEFAULT 0,
              PRIMARY KEY (tag, node));
          CREATE TABLE IF NOT EXISTS members (
              tag BLOB NOT NULL, node BLOB NOT NULL, version INTEGER NOT NULL,
@@ -694,7 +730,12 @@ pub fn open_with_key(path: &Path, db_key: Option<&[u8; 32]>) -> Result<Connectio
          CREATE TABLE IF NOT EXISTS pending_updates (
              tag BLOB NOT NULL, src BLOB NOT NULL, epoch INTEGER NOT NULL,
              msg BLOB NOT NULL, received_at INTEGER NOT NULL,
-             PRIMARY KEY (tag, src));",
+             PRIMARY KEY (tag, src));
+         CREATE TABLE IF NOT EXISTS reactions (
+             tag BLOB NOT NULL, target_src BLOB NOT NULL, target_msg_id BLOB NOT NULL,
+             reactor BLOB NOT NULL, version INTEGER NOT NULL, emoji TEXT NOT NULL,
+             at INTEGER NOT NULL,
+             PRIMARY KEY (tag, target_src, target_msg_id, reactor));",
     )?;
     tx.execute(
         "INSERT INTO meta (k, v) VALUES ('schema', ?1)
@@ -1100,13 +1141,14 @@ pub fn upsert_active_mailbox(
     )?;
     c.execute(
         "INSERT INTO group_mailboxes
-           (tag, node, version, removed, confirmed, added_after_seq)
-         VALUES (?1, ?2, ?3, 0, 0, ?4)
+           (tag, node, version, removed, confirmed, added_after_seq, refused_full)
+         VALUES (?1, ?2, ?3, 0, 0, ?4, 0)
          ON CONFLICT (tag, node) DO UPDATE
            SET version = excluded.version,
                removed = 0,
                confirmed = 0,
-               added_after_seq = excluded.added_after_seq",
+               added_after_seq = excluded.added_after_seq,
+               refused_full = 0",
         params![&tag.0[..], &node.0[..], version, added_after_seq],
     )?;
     Ok(())
@@ -1137,26 +1179,115 @@ pub fn outgoing_after_mailbox_added(
 }
 
 /// Mark mailbox `node` removed from `tag` (preserving its last issued version
-/// so re-adding it allocates a strictly higher version).
-pub fn mark_mailbox_removed(c: &Connection, tag: GroupTag, node: NodeId) -> Result<()> {
+/// so re-adding it allocates a strictly higher version). When `refused_full` is
+/// true, records that the mailbox was dropped after refusing `Join` as full.
+pub fn mark_mailbox_removed(
+    c: &Connection,
+    tag: GroupTag,
+    node: NodeId,
+    refused_full: bool,
+) -> Result<()> {
     let n = c.execute(
-        "UPDATE group_mailboxes SET removed = 1, confirmed = 0
+        "UPDATE group_mailboxes SET removed = 1, confirmed = 0, refused_full = ?3
          WHERE tag = ?1 AND node = ?2",
-        params![&tag.0[..], &node.0[..]],
+        params![&tag.0[..], &node.0[..], refused_full],
     )?;
     if n == 0 {
         c.execute(
-            "INSERT INTO group_mailboxes (tag, node, version, removed, confirmed)
-             VALUES (?1, ?2, 1, 1, 0)",
-            params![&tag.0[..], &node.0[..]],
+            "INSERT INTO group_mailboxes (tag, node, version, removed, confirmed, refused_full)
+             VALUES (?1, ?2, 1, 1, 0, ?3)",
+            params![&tag.0[..], &node.0[..], refused_full],
         )?;
     }
     Ok(())
 }
 
-/// Mark active mailbox `node` in `tag` confirmed after receiving a `Stored`
-/// ack from it (spec/mailbox.md §3). No-op when already confirmed so repeated
-/// `Stored` acks never bump `total_changes()` or bloat `processed`.
+/// Active unconfirmed (`removed = 0 AND confirmed = 0`) mailboxes for `tag`
+/// that are currently listed in `listed`, preserving `listed` priority order.
+pub fn unconfirmed_mailboxes(
+    c: &Connection,
+    tag: GroupTag,
+    listed: &[NodeId],
+) -> Result<Vec<NodeId>> {
+    if listed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut st = c.prepare(
+        "SELECT node FROM group_mailboxes
+         WHERE tag = ?1 AND removed = 0 AND confirmed = 0",
+    )?;
+    let rows: Vec<Vec<u8>> = st
+        .query_map(params![&tag.0[..]], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let unconfirmed: std::collections::BTreeSet<NodeId> = rows
+        .into_iter()
+        .map(|b| Ok(NodeId(b.as_slice().try_into()?)))
+        .collect::<Result<_>>()?;
+    Ok(listed
+        .iter()
+        .copied()
+        .filter(|mb| unconfirmed.contains(mb))
+        .collect())
+}
+
+/// All `(tag, mailbox)` pairs on open conversations administered by `admin`
+/// that are actively listed and still unconfirmed (`removed = 0 AND confirmed = 0`).
+pub fn all_unconfirmed_admin_mailboxes(
+    c: &Connection,
+    admin: NodeId,
+) -> Result<Vec<(GroupTag, NodeId)>> {
+    let mut st = c.prepare(
+        "SELECT c.tag, c.mailboxes, gm.node
+         FROM group_mailboxes gm
+         INNER JOIN conversations c ON c.tag = gm.tag
+         WHERE c.admin = ?1 AND c.closed = 0
+           AND gm.removed = 0 AND gm.confirmed = 0
+         ORDER BY c.tag, gm.node",
+    )?;
+    let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = st
+        .query_map(params![&admin.0[..]], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for (tag_b, mbs_b, node_b) in rows {
+        let tag = GroupTag(tag_b.as_slice().try_into()?);
+        let node = NodeId(node_b.as_slice().try_into()?);
+        if crate::store::roots_of(&mbs_b)?.contains(&node) {
+            out.push((tag, node));
+        }
+    }
+    Ok(out)
+}
+
+/// Mailboxes removed from `tag` after refusing `Join` as full whose notice has
+/// not yet been dismissed or cleared by re-adding, ordered by node id.
+pub fn full_refused_mailboxes(c: &Connection, tag: GroupTag) -> Result<Vec<NodeId>> {
+    let mut st = c.prepare(
+        "SELECT node FROM group_mailboxes
+         WHERE tag = ?1 AND removed = 1 AND refused_full = 1
+         ORDER BY node",
+    )?;
+    let rows: Vec<Vec<u8>> = st
+        .query_map(params![&tag.0[..]], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    rows.into_iter()
+        .map(|b| Ok(NodeId(b.as_slice().try_into()?)))
+        .collect()
+}
+
+/// Clear all full-mailbox refusal notices for `tag`.
+pub fn clear_mailbox_full_notices(c: &Connection, tag: GroupTag) -> Result<usize> {
+    Ok(c.execute(
+        "UPDATE group_mailboxes SET refused_full = 0
+         WHERE tag = ?1 AND refused_full != 0",
+        params![&tag.0[..]],
+    )?)
+}
+
+/// Mark active mailbox `node` in `tag` confirmed after receiving a `JoinAck`
+/// or `Stored` ack from it (spec/mailbox.md §3). No-op when already confirmed
+/// so repeated acks never bump `total_changes()` or bloat `processed`.
 pub fn confirm_mailbox(c: &Connection, tag: GroupTag, node: NodeId) -> Result<()> {
     c.execute(
         "UPDATE group_mailboxes SET confirmed = 1
@@ -1317,6 +1448,133 @@ pub fn mark_deleted(c: &Connection, tag: GroupTag, src: NodeId, msg_id: [u8; 8])
         params![&tag.0[..], &src.0[..], &msg_id[..]],
     )?;
     Ok(())
+}
+
+/// Stored reaction state `(version, emoji)` for a single `(tag, target, reactor)`.
+pub fn own_reaction(
+    c: &Connection,
+    tag: GroupTag,
+    target_src: NodeId,
+    target_msg_id: [u8; 8],
+    reactor: NodeId,
+) -> Result<Option<(u32, String)>> {
+    Ok(c.query_row(
+        "SELECT version, emoji FROM reactions
+             WHERE tag = ?1 AND target_src = ?2 AND target_msg_id = ?3 AND reactor = ?4",
+        params![
+            &tag.0[..],
+            &target_src.0[..],
+            &target_msg_id[..],
+            &reactor.0[..]
+        ],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()?)
+}
+
+/// Record `reactor`'s reaction on `(tag, target_src, target_msg_id)` if
+/// `version` is strictly newer than what is stored (spec/mls.md §4).
+/// Empty `emoji` is retained as a removal tombstone so older out-of-order adds
+/// cannot resurrect it. Orphan reactions (targeting a message not yet in
+/// `history`) are capped at [`MAX_ORPHAN_REACTIONS_PER_SENDER`] per
+/// `(tag, reactor)`. Returns whether the stored row changed.
+#[allow(clippy::too_many_arguments)]
+pub fn put_reaction(
+    c: &Connection,
+    tag: GroupTag,
+    target_src: NodeId,
+    target_msg_id: [u8; 8],
+    reactor: NodeId,
+    version: u32,
+    emoji: &str,
+    at: u32,
+) -> Result<bool> {
+    let existing: Option<u32> = c
+        .query_row(
+            "SELECT version FROM reactions
+             WHERE tag = ?1 AND target_src = ?2 AND target_msg_id = ?3 AND reactor = ?4",
+            params![
+                &tag.0[..],
+                &target_src.0[..],
+                &target_msg_id[..],
+                &reactor.0[..]
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if existing.is_some_and(|old| version <= old) {
+        return Ok(false);
+    }
+    c.execute(
+        "INSERT INTO reactions (tag, target_src, target_msg_id, reactor, version, emoji, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (tag, target_src, target_msg_id, reactor)
+         DO UPDATE SET version = excluded.version, emoji = excluded.emoji, at = excluded.at",
+        params![
+            &tag.0[..],
+            &target_src.0[..],
+            &target_msg_id[..],
+            &reactor.0[..],
+            version,
+            emoji,
+            at
+        ],
+    )?;
+    let target_in_history: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM history WHERE tag = ?1 AND src = ?2 AND msg_id = ?3)",
+        params![&tag.0[..], &target_src.0[..], &target_msg_id[..]],
+        |r| r.get(0),
+    )?;
+    if !target_in_history {
+        c.execute(
+            "DELETE FROM reactions
+             WHERE rowid IN (
+                 SELECT r.rowid FROM reactions r
+                 WHERE r.tag = ?1 AND r.reactor = ?2
+                   AND NOT EXISTS (
+                       SELECT 1 FROM history h
+                       WHERE h.tag = r.tag AND h.src = r.target_src AND h.msg_id = r.target_msg_id
+                   )
+                 ORDER BY r.at DESC, r.rowid DESC
+                 LIMIT -1 OFFSET ?3
+             )",
+            params![&tag.0[..], &reactor.0[..], MAX_ORPHAN_REACTIONS_PER_SENDER],
+        )?;
+    }
+    Ok(true)
+}
+
+pub type ReactionKey = (NodeId, [u8; 8]);
+pub type ReactionMap = std::collections::BTreeMap<ReactionKey, Vec<super::Reaction>>;
+type ReactionRow = (Vec<u8>, Vec<u8>, Vec<u8>, String, u32);
+
+/// Active (non-removed) reactions in `tag`, grouped by `(target_src, target_msg_id)`
+/// in chronological order of receipt.
+pub fn reactions_for_tag(c: &Connection, tag: GroupTag) -> Result<ReactionMap> {
+    let mut st = c.prepare(
+        "SELECT target_src, target_msg_id, reactor, emoji, at
+         FROM reactions
+         WHERE tag = ?1 AND emoji != ''
+         ORDER BY at ASC, rowid ASC",
+    )?;
+    let rows: Vec<ReactionRow> = st
+        .query_map(params![&tag.0[..]], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut map = ReactionMap::new();
+    for (target_src, target_msg_id, reactor, emoji, at) in rows {
+        let key = (
+            NodeId(target_src.as_slice().try_into()?),
+            target_msg_id.as_slice().try_into()?,
+        );
+        map.entry(key).or_default().push(super::Reaction {
+            from: NodeId(reactor.as_slice().try_into()?),
+            emoji,
+            at,
+        });
+    }
+    Ok(map)
 }
 
 /// A received advisory re-home notice for `old_tag` (spec/mls.md §5).
@@ -2114,11 +2372,11 @@ mod retention_tests {
 
         // Removing and re-adding allocates version 2 across both roles, and
         // active_mailbox_version never downgrades to 1 when removed = 1.
-        mark_mailbox_removed(&conn, solo_tag, mb1)?;
+        mark_mailbox_removed(&conn, solo_tag, mb1, false)?;
         assert_eq!(next_mailbox_version(&conn, solo_tag, mb1)?, 2);
         assert_eq!(next_version(&conn, solo_tag, mb1)?, 2);
         upsert_active_mailbox(&conn, solo_tag, mb1, 3)?;
-        mark_mailbox_removed(&conn, solo_tag, mb1)?;
+        mark_mailbox_removed(&conn, solo_tag, mb1, false)?;
         assert_eq!(active_mailbox_version(&conn, solo_tag, mb1)?, 3);
         Ok(())
     }
@@ -2552,6 +2810,82 @@ mod retention_tests {
             |r| r.get(0),
         )?;
         assert_eq!(net_seq, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn v26_upgrades_to_v27_with_refused_full_default_zero() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("chat.db");
+        let tag = GroupTag([0x11u8; 16]);
+        let mb = NodeId([0x22u8; 16]);
+        {
+            let conn = open(&path)?;
+            conn.execute(
+                "INSERT INTO group_mailboxes (tag, node, version, removed, confirmed)
+                 VALUES (?1, ?2, 1, 1, 0)",
+                params![&tag.0[..], &mb.0[..]],
+            )?;
+            conn.execute_batch(
+                "ALTER TABLE group_mailboxes DROP COLUMN refused_full;
+                 UPDATE meta SET v = '26' WHERE k = 'schema';",
+            )?;
+        }
+        let upgraded = open(&path)?;
+        let version: String =
+            upgraded.query_row("SELECT v FROM meta WHERE k = 'schema'", [], |r| r.get(0))?;
+        assert_eq!(version, SCHEMA.to_string());
+        let refused_full: i64 = upgraded.query_row(
+            "SELECT refused_full FROM group_mailboxes WHERE tag = ?1 AND node = ?2",
+            params![&tag.0[..], &mb.0[..]],
+            |r| r.get(0),
+        )?;
+        assert_eq!(refused_full, 0);
+        assert!(full_refused_mailboxes(&upgraded, tag)?.is_empty());
+
+        // Marking removed with refused_full = true surfaces it until dismissed or re-added.
+        mark_mailbox_removed(&upgraded, tag, mb, true)?;
+        assert_eq!(full_refused_mailboxes(&upgraded, tag)?, vec![mb]);
+        assert_eq!(clear_mailbox_full_notices(&upgraded, tag)?, 1);
+        assert!(full_refused_mailboxes(&upgraded, tag)?.is_empty());
+
+        mark_mailbox_removed(&upgraded, tag, mb, true)?;
+        assert_eq!(full_refused_mailboxes(&upgraded, tag)?, vec![mb]);
+        upsert_active_mailbox(&upgraded, tag, mb, 2)?;
+        assert!(full_refused_mailboxes(&upgraded, tag)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn v27_upgrades_to_v28_with_reactions_table() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("chat.db");
+        let tag = GroupTag([0x33u8; 16]);
+        let src = NodeId([0x44u8; 16]);
+        let msg_id = [0x55u8; 8];
+        {
+            let conn = open(&path)?;
+            conn.execute_batch(
+                "DROP TABLE reactions;
+                 UPDATE meta SET v = '27' WHERE k = 'schema';",
+            )?;
+        }
+        let upgraded = open(&path)?;
+        let version: String =
+            upgraded.query_row("SELECT v FROM meta WHERE k = 'schema'", [], |r| r.get(0))?;
+        assert_eq!(version, SCHEMA.to_string());
+        assert!(put_reaction(
+            &upgraded,
+            tag,
+            src,
+            msg_id,
+            src,
+            1,
+            "👍",
+            1_700_000_000
+        )?);
+        let map = reactions_for_tag(&upgraded, tag)?;
+        assert_eq!(map[&(src, msg_id)][0].emoji, "👍");
         Ok(())
     }
 }

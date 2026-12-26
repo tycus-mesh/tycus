@@ -44,6 +44,7 @@ export 'src/rust/api/chat.dart'
         QuicState,
         RadioParams,
         RadioState,
+        Reaction,
         RestoreResult,
         RnodeConfig,
         Status,
@@ -118,6 +119,9 @@ abstract interface class Facade {
   /// `GroupMailboxes` list without bumping its version (admin only,
   /// spec/mls.md §4, spec/mailbox.md §3).
   Future<void> refreshGroupMailboxes(String conv);
+
+  /// Clears any full-mailbox refusal notices for [conv] (admin only).
+  Future<void> dismissMailboxFullNotices(String conv);
   Future<String> offer(String conv);
 
   /// Requests a single-use standard-node (`flags = 0`) network invitation
@@ -147,6 +151,10 @@ abstract interface class Facade {
   Future<rust.AutoDownloadPolicy> mediaAutoDownload();
   Future<void> setMediaAutoDownload(rust.AutoDownloadPolicy policy);
   Future<void> retry(String conv, String msg);
+
+  /// Sets, replaces, or removes (`emoji == ''`) this device's emoji reaction on
+  /// message ([from], [msg]) in conversation [conv] (spec/mls.md §4).
+  Future<void> react(String conv, String from, String msg, String emoji);
 
   /// Removes a message from this device's local history.
   Future<void> deleteMessage(String conv, String from, String msg);
@@ -195,6 +203,22 @@ abstract interface class Facade {
   /// Signals that the host network changed or the app resumed from
   /// background: rebinds ephemeral QUIC sockets and retries dials immediately.
   Future<void> networkChanged();
+
+  /// Pauses or resumes QUIC links and dialers (iOS background lifecycle)
+  /// without affecting LoRa radios.
+  Future<void> setQuicSuspended(bool suspended);
+
+  /// Registers or updates this device's wake-up push endpoint in memory and
+  /// syncs it (with open conversation tags) to the home server over `msg-push/1`.
+  Future<void> setPushRegistration(String pushUrl, String authToken);
+
+  /// Clears the active in-memory push registration and best-effort unregisters
+  /// from the home server over `msg-push/1`.
+  Future<void> clearPushRegistration();
+
+  /// Whether the active push registration and current open conversation tags
+  /// have been acknowledged by this device's issuer over `msg-push/1`.
+  Future<bool> pushSynced();
 
   /// The radio media this node holds, from the network it joined.
   Future<List<rust.Medium>> radioMedia();
@@ -420,6 +444,9 @@ class RustFacade implements Facade {
   Future<void> refreshGroupMailboxes(String conv) =>
       rust.refreshGroupMailboxes(conv: conv);
   @override
+  Future<void> dismissMailboxFullNotices(String conv) =>
+      rust.dismissMailboxFullNotices(conv: conv);
+  @override
   Future<String> offer(String conv) => rust.offer(conv: conv);
   @override
   Future<String> networkInvite(int ttlS, {String? conv}) =>
@@ -493,6 +520,9 @@ class RustFacade implements Facade {
   Future<void> retry(String conv, String msg) =>
       rust.retry(conv: conv, msg: msg);
   @override
+  Future<void> react(String conv, String from, String msg, String emoji) =>
+      rust.react(conv: conv, from: from, msg: msg, emoji: emoji);
+  @override
   Future<void> deleteMessage(String conv, String from, String msg) =>
       rust.deleteMessage(conv: conv, from: from, msg: msg);
   @override
@@ -536,6 +566,16 @@ class RustFacade implements Facade {
   Future<List<String>> logTail(int lines) => rust.logTail(lines: lines);
   @override
   Future<void> networkChanged() => rust.networkChanged();
+  @override
+  Future<void> setQuicSuspended(bool suspended) =>
+      rust.setQuicSuspended(suspended: suspended);
+  @override
+  Future<void> setPushRegistration(String pushUrl, String authToken) =>
+      rust.setPushRegistration(pushUrl: pushUrl, authToken: authToken);
+  @override
+  Future<void> clearPushRegistration() => rust.clearPushRegistration();
+  @override
+  Future<bool> pushSynced() => rust.pushSynced();
   @override
   Future<List<rust.Medium>> radioMedia() => rust.radioMedia();
   @override

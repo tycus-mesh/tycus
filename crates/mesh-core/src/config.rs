@@ -115,8 +115,8 @@ impl Default for Config {
             expiry_slack_s: 300.0,
             max_lifetime_s: 7.0 * 86_400.0,
             unicast_ttl_s: None,
-            max_trees: 256,
-            max_branches_per_neighbor: 64,
+            max_trees: 2_048,
+            max_branches_per_neighbor: 512,
             announce_s: 9000.0,
             seqno_per_period: 16,
         }

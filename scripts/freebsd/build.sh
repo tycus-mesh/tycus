@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-build `node` for FreeBSD 15.0+ amd64 (`x86_64-unknown-freebsd`).
+# Cross-build `node` for FreeBSD 15.1+ amd64 (`x86_64-unknown-freebsd`).
 #
 # Uses clang + lld and a pinned FreeBSD base.txz sysroot (downloaded once,
 # verified by SHA-256, cached in ~/.cache/msg-freebsd or $FREEBSD_SYSROOT).
@@ -11,9 +11,9 @@
 #   CARGO_TARGET_DIR  override Cargo's target directory (standard Cargo env)
 set -euo pipefail
 
-FREEBSD_VERSION="15.0-RELEASE"
-# Official SHA-256 from releases/amd64/amd64/15.0-RELEASE/MANIFEST.
-BASE_SHA256="ac0c933cc02ee8af4da793f551e4a9a15cdcf0e67851290b1e8c19dd6d30bba8"
+FREEBSD_VERSION="15.1-RELEASE"
+# Official SHA-256 from releases/amd64/amd64/15.1-RELEASE/MANIFEST.
+BASE_SHA256="3768988b151c20f965679062b065c63a977d6bbb9f47fd83695ec2c40790c18f"
 BASE_URL="https://download.freebsd.org/releases/amd64/amd64/${FREEBSD_VERSION}/base.txz"
 TARGET="x86_64-unknown-freebsd"
 
@@ -68,23 +68,26 @@ export CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_RUSTFLAGS="-C target-cpu=generic"
 
 cd "$ROOT"
 cargo build --locked --release -p node --bin node --target "$TARGET"
+cargo build --locked --release -p push-relay --bin tycus-push --target "$TARGET"
 
-BIN="${CARGO_TARGET_DIR:-$ROOT/target}/${TARGET}/release/node"
-file_out=$(file "$BIN")
-echo "$file_out"
-if [[ $file_out != *"ELF 64-bit LSB"*"x86-64"*"FreeBSD"* ]]; then
-    echo "freebsd-build: unexpected binary format for ${BIN}: ${file_out}" >&2
-    exit 1
-fi
+for name in node tycus-push; do
+    BIN="${CARGO_TARGET_DIR:-$ROOT/target}/${TARGET}/release/${name}"
+    file_out=$(file "$BIN")
+    echo "$file_out"
+    if [[ $file_out != *"ELF 64-bit LSB"*"x86-64"*"FreeBSD"* ]]; then
+        echo "freebsd-build: unexpected binary format for ${BIN}: ${file_out}" >&2
+        exit 1
+    fi
 
-dynamic=$(readelf -d "$BIN")
-needed=$(grep '(NEEDED)' <<<"$dynamic" || true)
-echo "$needed"
-if [[ -z $needed ]]; then
-    echo "freebsd-build: no NEEDED libraries found in ${BIN}" >&2
-    exit 1
-fi
-if grep -qE 'libc\.so\.6|ld-linux' <<<"$needed"; then
-    echo "freebsd-build: binary unexpectedly links Linux libraries" >&2
-    exit 1
-fi
+    dynamic=$(readelf -d "$BIN")
+    needed=$(grep '(NEEDED)' <<<"$dynamic" || true)
+    echo "$needed"
+    if [[ -z $needed ]]; then
+        echo "freebsd-build: no NEEDED libraries found in ${BIN}" >&2
+        exit 1
+    fi
+    if grep -qE 'libc\.so\.6|ld-linux' <<<"$needed"; then
+        echo "freebsd-build: binary unexpectedly links Linux libraries" >&2
+        exit 1
+    fi
+done

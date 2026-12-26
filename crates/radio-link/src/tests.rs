@@ -23,6 +23,7 @@ use std::ops::{Deref, DerefMut};
 use ed25519_dalek::SigningKey;
 use mesh_core::{Defer, GroupTag, MsgId, NodeId, SEC};
 use mesh_link::LORA_CAPS;
+use mesh_link::auth::{open, open_with};
 
 use super::*;
 
@@ -502,13 +503,16 @@ impl Net {
     }
 
     fn transmit(&mut self, i: usize, unit: Vec<u8>) {
-        // Let the receiving link verify Reply, Probe and Pong with its peer keys.
-        let body = if matches!(unit[0], REPLY_BYTE | PROBE_BYTE | PONG_BYTE) {
-            &unit[..unit.len() - TagLen::RADIO.bytes()]
-        } else {
-            open(&KEY, TagLen::RADIO, &unit).expect("sealed")
-        };
-        let frame = Frame::decode(body).unwrap();
+        // Decrypt the outer medium layer; let the receiving link verify Reply,
+        // Probe and Pong with its peer keys.
+        let (plain, tag) = decrypt_unverified(&KEY, TagLen::RADIO, &unit).expect("sealed");
+        if !matches!(
+            plain.first().copied(),
+            Some(REPLY_BYTE | PROBE_BYTE | PONG_BYTE)
+        ) {
+            assert!(verify_tag(&KEY, TagLen::RADIO, &plain, tag), "sealed");
+        }
+        let frame = Frame::decode(&plain).unwrap();
         if let Frame::Reply { to, .. } = frame
             && !self.replies_on_air
             && !self.at_once
@@ -1190,7 +1194,7 @@ fn resuming_drops_what_was_in_flight_and_late_answers_name_nothing() {
         now = a.next_wake().expect("the owed message goes again");
     };
     let Ok(Frame::Data { boot, seq, rx, .. }) =
-        Frame::decode(open(&KEY, TagLen::RADIO, &unit).unwrap())
+        Frame::decode(&open(&KEY, TagLen::RADIO, &unit).unwrap())
     else {
         panic!("not data")
     };
@@ -1970,7 +1974,7 @@ fn reply_unit(link: &Link, attempt: AttemptId, reply: HopReply, key: Option<&Lin
         seq: w.transfer.seq,
         reply,
     };
-    seal(key.unwrap_or(&w.reply_key), TagLen::RADIO, f.encode())
+    seal_with(&KEY, key.unwrap_or(&w.reply_key), TagLen::RADIO, f.encode())
 }
 
 /// One link from node 1 to node 2, message `n` queued and its events
@@ -2245,10 +2249,10 @@ fn a_forged_or_misdirected_reply_is_dropped() {
         // The pair key alone cannot authenticate a custody outcome.
         reply_unit(l, a, HopReply::Accepted, Some(&pair)),
         // Another transfer, another epoch, another sender, not to us.
-        seal(&key, TagLen::RADIO, reply(2, 1, boot, seq + 1)),
-        seal(&key, TagLen::RADIO, reply(2, 1, boot + 1, seq)),
-        seal(&key, TagLen::RADIO, reply(3, 1, boot, seq)),
-        seal(&key, TagLen::RADIO, reply(2, 3, boot, seq)),
+        seal_with(&KEY, &key, TagLen::RADIO, reply(2, 1, boot, seq + 1)),
+        seal_with(&KEY, &key, TagLen::RADIO, reply(2, 1, boot + 1, seq)),
+        seal_with(&KEY, &key, TagLen::RADIO, reply(3, 1, boot, seq)),
+        seal_with(&KEY, &key, TagLen::RADIO, reply(2, 3, boot, seq)),
     ];
     for unit in &bad {
         l.on_frame(now, unit, |_| 0);
@@ -2322,7 +2326,7 @@ fn hellos_are_broadcast_once_per_trickle_interval() {
     let t1 = next_hello(&mut a, 0, 3600 * SEC).unwrap();
     assert!(t1 < window, "{t1}");
     let u = a.poll(t1).unwrap();
-    let Ok(Frame::Data { rx, chunk, .. }) = Frame::decode(open(&KEY, TagLen::RADIO, &u).unwrap())
+    let Ok(Frame::Data { rx, chunk, .. }) = Frame::decode(&open(&KEY, TagLen::RADIO, &u).unwrap())
     else {
         panic!()
     };
@@ -2698,8 +2702,11 @@ fn a_reply_taken_brings_a_binding_up() {
         seq,
         reply: HopReply::Accepted,
     };
-    a.link
-        .on_frame(SEC, &seal(&reply_key, TagLen::RADIO, reply.encode()), |_| 0);
+    a.link.on_frame(
+        SEC,
+        &seal_with(&KEY, &reply_key, TagLen::RADIO, reply.encode()),
+        |_| 0,
+    );
     let ev = a.link.take_events();
     assert!(
         ev.contains(&Event::Up {
@@ -3003,7 +3010,7 @@ fn an_announce_supersedes_a_queued_one_from_the_same_origin() {
         while !a.queue.is_empty() {
             while let Some(u) = a.poll(now) {
                 let Ok(Frame::Data { rx, chunk, .. }) =
-                    Frame::decode(open(&KEY, TagLen::RADIO, &u).unwrap())
+                    Frame::decode(&open(&KEY, TagLen::RADIO, &u).unwrap())
                 else {
                     panic!()
                 };
@@ -3056,16 +3063,18 @@ fn down_binding_probe_revives_idle_neighbor_without_waiting_for_hello() {
         (wake - t0) / SEC
     );
 
-    // At wake, node 1 emits a 17-byte pair-keyed Probe.
+    // At wake, node 1 emits a 17-byte SIV-encrypted, pair-keyed Probe.
     let probe = a.poll(wake).expect("probe frame");
-    assert_eq!(probe[0], PROBE_BYTE);
+    let (probe_plain, _) = decrypt_unverified(&KEY, TagLen::RADIO, &probe).unwrap();
+    assert_eq!(probe_plain[0], PROBE_BYTE);
     assert_eq!(probe.len(), PROBE_LEN + TagLen::RADIO.bytes());
     assert_eq!(a.stats().tx_probes, 1);
 
-    // Node 2 receives the Probe and queues a 17-byte pair-keyed Pong.
+    // Node 2 receives the Probe and queues a 17-byte SIV-encrypted, pair-keyed Pong.
     b.on_frame(wake + 100 * MS, &probe, |_| 0);
     let pong = b.poll(wake + 100 * MS).expect("pong frame");
-    assert_eq!(pong[0], PONG_BYTE);
+    let (pong_plain, _) = decrypt_unverified(&KEY, TagLen::RADIO, &pong).unwrap();
+    assert_eq!(pong_plain[0], PONG_BYTE);
     assert_eq!(pong.len(), PROBE_LEN + TagLen::RADIO.bytes());
     assert_eq!(b.stats().tx_pongs, 1);
 
@@ -3109,7 +3118,8 @@ fn one_way_link_probe_does_not_revive_the_receiver_or_flap() {
     assert!(!b.neighbors.is_up(1), "Probe must not revive down binding");
     assert!(b.take_events().is_empty());
     let pong = b.poll(wake + 100 * MS).expect("pong");
-    assert_eq!(pong[0], PONG_BYTE);
+    let (pong_plain, _) = decrypt_unverified(&KEY, TagLen::RADIO, &pong).unwrap();
+    assert_eq!(pong_plain[0], PONG_BYTE);
     // Pong is lost (B -> A cut); A stays down and backs off.
     assert!(!a.neighbors.is_up(2));
     let next_wake = a.next_wake().expect("backed-off probe");
@@ -3196,7 +3206,7 @@ fn adversarial_probe_and_pong_frames_are_ignored_and_respect_duty() {
     bind_quietly(&mut b, &[1]);
     let pair = LinkKey(a.neighbors.get(2).unwrap().pair);
     let Frame::Probe { nonce: pending, .. } =
-        Frame::decode(open(&pair, TagLen::RADIO, &probe).unwrap()).unwrap()
+        Frame::decode(&open_with(&KEY, &pair, TagLen::RADIO, &probe).unwrap()).unwrap()
     else {
         panic!("expected Probe");
     };
@@ -3213,14 +3223,24 @@ fn adversarial_probe_and_pong_frames_are_ignored_and_respect_duty() {
         // Signed with medium key instead of pair key.
         seal(&KEY, TagLen::RADIO, pong(2, 1, 1, pending)),
         // Signed with a wrong pair key.
-        seal(&LinkKey([9; 32]), TagLen::RADIO, pong(2, 1, 1, pending)),
+        seal_with(
+            &KEY,
+            &LinkKey([9; 32]),
+            TagLen::RADIO,
+            pong(2, 1, 1, pending),
+        ),
         // Wrong nonce (replay of an earlier probe).
-        seal(&pair, TagLen::RADIO, pong(2, 1, 1, pending.wrapping_add(1))),
+        seal_with(
+            &KEY,
+            &pair,
+            TagLen::RADIO,
+            pong(2, 1, 1, pending.wrapping_add(1)),
+        ),
         // Stale/wrong boot epoch.
-        seal(&pair, TagLen::RADIO, pong(2, 1, 2, pending)),
+        seal_with(&KEY, &pair, TagLen::RADIO, pong(2, 1, 2, pending)),
         // Wrong sender or recipient address.
-        seal(&pair, TagLen::RADIO, pong(3, 1, 1, pending)),
-        seal(&pair, TagLen::RADIO, pong(2, 3, 1, pending)),
+        seal_with(&KEY, &pair, TagLen::RADIO, pong(3, 1, 1, pending)),
+        seal_with(&KEY, &pair, TagLen::RADIO, pong(2, 3, 1, pending)),
     ];
     for u in &bad {
         a.on_frame(wake + 100 * MS, u, |_| 0);
@@ -4023,4 +4043,69 @@ fn local_traffic_without_airtime_does_not_hold_feedback_back() {
     link.poll(next + slot).expect("the second ACK");
     assert_eq!(link.stats().tx_acks, 2);
     assert_eq!(link.stats().tx_data + link.stats().tx_announces, 0);
+}
+
+#[test]
+fn encrypted_pongs_coalesce_in_place_and_wire_hides_plaintext() {
+    let sc = link_sched::Config {
+        concurrency: 1,
+        max_data_bytes: 1 << 20,
+        max_control_groups: 64,
+        keep_accepted: 60 * SEC,
+    };
+    let mut b = Link::new(config(2, 1), &sc).unwrap();
+    bind_quietly(&mut b, &[1]);
+    let pair = LinkKey(b.neighbors.get(1).unwrap().pair);
+
+    // Send two Probes from node 1 spaced beyond min_gap before b polls its queue:
+    // the second encrypted Pong must replace the first in place.
+    let probe = |nonce| {
+        seal_with(
+            &KEY,
+            &pair,
+            TagLen::RADIO,
+            Frame::Probe {
+                src: 1,
+                to: 2,
+                boot: 1,
+                nonce,
+            }
+            .encode(),
+        )
+    };
+    let p1 = probe(1);
+    let p2 = probe(2);
+    // Neither wire unit reveals the plaintext Probe frame prefix.
+    assert_ne!(
+        &p1[..PROBE_LEN],
+        Frame::Probe {
+            src: 1,
+            to: 2,
+            boot: 1,
+            nonce: 1,
+        }
+        .encode()
+        .as_slice()
+    );
+    b.on_frame(0, &p1, |_| 0);
+    b.on_frame(60 * SEC, &p2, |_| 0);
+    // Only one Pong should be queued, and it must carry nonce 2.
+    let pong = b.poll(60 * SEC).expect("coalesced pong");
+    assert!(b.poll(61 * SEC).is_none(), "second pong replaced the first");
+    let decoded = Frame::decode(&open_with(&KEY, &pair, TagLen::RADIO, &pong).unwrap()).unwrap();
+    assert_eq!(
+        decoded,
+        Frame::Pong {
+            src: 2,
+            to: 1,
+            boot: 1,
+            nonce: 2,
+        }
+    );
+    // Wire bytes also fail verification under a wrong medium key.
+    let mut wrong_cfg = config(1, 1);
+    wrong_cfg.key = LinkKey([0xaa; 32]);
+    let mut outsider = Link::new(wrong_cfg, &sc).unwrap();
+    outsider.on_frame(60 * SEC, &pong, |_| 0);
+    assert!(outsider.stats().rx_frames == 0);
 }

@@ -1,4 +1,4 @@
-# Datagram link wire format, version 1
+# Datagram link wire format, version 2
 
 This is what goes on a datagram link (LoRa, UDP) between neighbors. This document and [`crates/mesh-link/tests/vectors.txt`](../crates/mesh-link/tests/vectors.txt) define it.
 
@@ -9,7 +9,7 @@ Stream links (QUIC) don't use these frames.
 ## Conventions
 
 - Integers are big-endian.
-- An **address** is 2 bytes and identifies an interface on one medium. No two interfaces on one medium may share one. Each interface's address is configured or derived. A derived address comes from the node id ([net.md](net.md), Identifiers): the node id's last 2 bytes, as an integer. The node id is already a hash, so these addresses spread evenly. Nobody checks how an address was chosen, and two derived ones can collide (Address collisions). A node with two interfaces on one medium sets at least one address by hand; at most one of them is on at a time ([app.md](app.md) §8). An interface that overrides its medium's radio parameters ([enroll.md](enroll.md) §4, Overrides) is still on that medium for this rule.
+- An **address** is 2 bytes and identifies an interface on one medium. No two interfaces on one medium may share one. Each interface's address is explicitly configured or ephemeral. When no address is configured, the interface chooses a uniformly random 2-byte address on each fresh start, avoiding collisions with any other local interface on the same medium; a resume after a stop keeps its address (Stopping and starting an interface). Nobody checks how an address was chosen, and two interfaces on different nodes can collide by chance (Address collisions). Explicit `addr` configuration overrides remain supported for static setups and tests; at most one interface on a medium is on at a time ([app.md](app.md) §8). An interface that overrides its medium's radio parameters ([enroll.md](enroll.md) §4, Overrides) is still on that medium for this rule.
 - A node proves which address is its own with a LinkHello ([net.md](net.md), LinkHello), which **binds** the address to its node id at each receiver.
 - A **transfer** is one network message sent by one interface. It is named by (sender address, boot epoch, sequence number).
 - The **sequence number** comes from one counter per interface, shared by broadcasts and acknowledged transfers. It starts at 0 when the interface starts afresh and wraps after 65535.
@@ -23,17 +23,29 @@ Stream links (QUIC) don't use these frames.
 ## On the medium
 
 ```
-frame bytes | tag (8 bytes on radio)
+ciphertext | tag (8 bytes on radio)
 ```
 
-- The **tag** is the first 8 bytes of HMAC-SHA256 over the frame bytes. A medium may configure a longer tag, up to 32 bytes; every frame on it then carries that length.
-- **Which key.** Reply (type 7) uses the message-specific reply key below. Probe (type 5) and Pong (type 6) use the pair key of their two nodes. Every other frame is keyed with the medium's link key. The first byte of the frame says which, and is read before the tag is checked.
+- The **tag** `T` is the first 8 bytes of `HMAC-SHA256(auth_key, frame_bytes)` over the **plaintext** frame bytes. A medium may configure a longer tag, up to 32 bytes; every frame on it then carries that length (`tag_len`).
+- **Which `auth_key`.** Reply (type 7) uses the message-specific `reply_key` below. Probe (type 5) and Pong (type 6) use the `pair_key` of their two nodes. Every other frame (`Data`, `Ack`, `Nack`) is authenticated with the medium's `link_key`.
 - The **link key** is 32 bytes, shared by everyone allowed on the medium. A node receives it when it joins the network.
+- **Outer SIV encryption (zero overhead).** Before transmission, `frame_bytes` is encrypted using a Synthetic-IV (SIV) construction derived from the medium's `link_key` and `T`:
+  1. Derive a 32-byte encryption key from `link_key`: `enc_key = HKDF-SHA256(salt = ASCII("tycus-link-enc-v2"), ikm = link_key, info = ASCII("key"))`.
+  2. Derive a 12-byte IETF ChaCha20 nonce from the transmitted `tag_len`-byte tag `T`: `nonce = SHA-256(ASCII("tycus-link-nonce-v2") || T)[..12]`.
+  3. Encrypt `frame_bytes` with IETF ChaCha20 (RFC 8439, initial block counter 0) under `(enc_key, nonce)` to obtain `ciphertext`, and transmit `ciphertext || T` (0 extra bytes on air).
+- **On receive.**
+  1. If the received unit is shorter than `tag_len` bytes, drop and count it.
+  2. Split `ciphertext` and the trailing `tag_len`-byte tag `T`.
+  3. Decrypt `ciphertext` under `(enc_key, nonce(T))` to recover candidate plaintext `frame_bytes`.
+  4. Inspect `frame_bytes[0]` (must have version nibble `2` and a valid frame type) to dispatch `Data`/`Ack`/`Nack` vs `Reply`/`Probe`/`Pong`, look up `pair_key` or `reply_key` if needed, and verify `T == HMAC-SHA256(auth_key, frame_bytes)[..tag_len]` in constant time before accepting or mutating any state.
 - A unit whose tag doesn't verify is dropped and counted. Nothing in it is used.
-- On LoRa through an RNode, frame plus tag is at most 254 bytes. The RNode adds its own 1-byte header on air.
-- The link tag keeps outsiders off the link. It doesn't tell key holders apart, and a recorded unit still verifies if replayed: anyone can replay what they recorded. A receiver ignores ordinary data outside the bound epoch, the bound (or recently remembered) node's own LinkHello from an earlier epoch, and any Data or LinkHello transfer whose same-epoch sequence number is already in or behind that peer's 64-transfer sliding replay window (Earlier boot epochs). The pair key tells nodes apart, so only the two nodes of a pair can make a Reply's, Probe's, or Pong's tag.
-- **Nothing is encrypted** at this layer: anyone listening sees node ids, group tags, capabilities, announces (gateway addresses included) and sizes. Chat messages are encrypted end to end above it ([mls.md](mls.md)).
-- **The link key is never rotated** by the protocol: a revoked device keeps it until every node is re-provisioned by hand ([enroll.md](enroll.md) §5).
+- On LoRa through an RNode, ciphertext plus tag is at most 254 bytes. The RNode adds its own 1-byte header on air.
+- **Security model and limits.**
+  - **Outsiders without `link_key`** see bytes indistinguishable from uniform random (length and timing aside): frame types, link addresses, boot epochs, sequence numbers, `LinkHello` credential chains, `Announce` gateway addresses, `group_tag`s, and capabilities are all hidden from passive eavesdroppers who do not hold `link_key`.
+  - **Deterministic SIV retransmission linkability:** Because `T` is a deterministic MAC of `frame_bytes` and `nonce` is derived from `T`, an exact retransmission of identical plaintext `frame_bytes` (such as an ARQ repair frame or a repeated ACK/Reply) produces identical `ciphertext || T`. Any change to `frame_bytes` changes `T` and uses a fresh ChaCha20 keystream.
+  - **Insiders holding `link_key`** share the outer encryption key and can still decrypt the outer layer of every frame (including `Probe`, `Pong`, and `Reply` headers) and forge link-keyed frames (`Data`, `Ack`, `Nack`). The `pair_key` and `reply_key` tell nodes apart, so only the two nodes of a pair can make a valid `Reply`, `Probe`, or `Pong` tag. Chat messages remain encrypted end to end above this layer ([mls.md](mls.md)).
+  - **Replay protection:** A recorded unit still verifies if replayed. A receiver ignores ordinary data outside the bound epoch, the bound (or recently remembered) node's own LinkHello from an earlier epoch, and any Data or LinkHello transfer whose same-epoch sequence number is already in or behind that peer's replay history (Earlier boot epochs).
+  - **The link key is never rotated** by the protocol: a revoked device keeps it until every node is re-provisioned by hand ([enroll.md](enroll.md) §5).
 
 ### Pair key
 
@@ -48,13 +60,13 @@ The key changes only with the link key, so it needs no state and survives restar
 
 ## Frames
 
-The first byte is `version << 4 | type`. This is version 1. A receiver drops any other version and any unknown type.
+The first byte of the plaintext frame is `version << 4 | type`. This is version 2. A receiver drops any other version and any unknown type.
 
 ### Data (type 1)
 
 | Offset | Size | Field |
 |---:|---:|---|
-| 0 | 1 | `0x11` |
+| 0 | 1 | `0x21` |
 | 1 | 2 | sender address |
 | 3 | 2 | boot epoch |
 | 5 | 2 | sequence number |
@@ -77,7 +89,7 @@ Exactly 9 bytes. The sender of this frame holds every fragment of the transfer.
 
 | Offset | Size | Field |
 |---:|---:|---|
-| 0 | 1 | `0x12` |
+| 0 | 1 | `0x22` |
 | 1 | 2 | sender address (the receiver of the transfer) |
 | 3 | 2 | address of the transfer's sender |
 | 5 | 2 | the transfer's boot epoch |
@@ -89,7 +101,7 @@ The sender of this frame lacks some fragments of the transfer.
 
 | Offset | Size | Field |
 |---:|---:|---|
-| 0 | 9 | as ACK, with `0x13` |
+| 0 | 9 | as ACK, with `0x23` |
 | 9 | 1 | fragment count *t*, 1 to 255 |
 | 10 | ⌈*t*/8⌉ | bitmap: fragment *i* is missing if bit *i* mod 8 (least significant first) of byte *i*/8 is set |
 
@@ -107,7 +119,7 @@ The network layer's reply to one acknowledged transfer ([net.md](net.md), Custod
 
 | Offset | Size | Field |
 |---:|---:|---|
-| 0 | 9 | as ACK, with `0x17`: sender address (the receiver of the transfer), address of the transfer's sender, the transfer's boot epoch, the transfer's sequence number |
+| 0 | 9 | as ACK, with `0x27`: sender address (the receiver of the transfer), address of the transfer's sender, the transfer's boot epoch, the transfer's sequence number |
 | 9 | 1 | reply: 2 Accepted, 3 Rejected, 4 Busy (the type bytes of the stream link reply, [net.md](net.md)) |
 | 10 | 0 or 1 | for Rejected, the refusal code; for Busy, the deferral code ([net.md](net.md)); nothing for Accepted |
 
@@ -120,7 +132,7 @@ Lightweight liveness probe for a down binding when custody work is owed to its n
 
 | Offset | Size | Field |
 |---:|---:|---|
-| 0 | 1 | `0x15` (Probe) or `0x16` (Pong) |
+| 0 | 1 | `0x25` (Probe) or `0x26` (Pong) |
 | 1 | 2 | sender address |
 | 3 | 2 | destination address |
 | 5 | 2 | probing sender's boot epoch |
@@ -179,7 +191,7 @@ A verified LinkHello binds its signed address and epoch. The receiver remembers 
 
 ### Address collisions
 
-No two interfaces on one medium may share an address (Conventions), but nothing on the wire prevents it. Derived addresses collide by chance, and addresses set by hand can collide too. Among *n* nodes with derived addresses on a medium, the chance of a collision is about *n*² / 131,072: 0.3% for 20 nodes, 2.4% for 57.
+No two interfaces on one medium may share an address (Conventions), but nothing on the wire prevents it. Ephemeral random addresses collide by chance, and addresses set by hand can collide too. Among *n* nodes with random addresses on a medium, the chance of a collision is about *n*² / 131,072: 0.3% for 20 nodes, 2.4% for 57.
 
 - **The neighbors can't tell.** Each LinkHello that passes rebinds the address to its own node, whatever its epoch (Earlier boot epochs), so the binding flips between the two nodes at their hellos. Frames from both are taken as the bound node's: their feedback and data mix, the other node's Replies fail their tag check (Pair key), and hops to the address are lost or go to the wrong node, which is safe (every message is signed by its source) but unreliable.
 - **The two nodes can, so one of them reports it.** A node never binds its own address. A node that takes a LinkHello that passes its checks ([net.md](net.md), LinkHello), signed by another node, for the address of its own interface on that medium, reports the collision in its status ([app.md](app.md) §6, `Status`), naming the other node. That hello binds nothing and has none of a binding hello's effects: no link comes up, the timer isn't reset (reset 2) and no revocation digest is compared. The node doesn't change its address by itself: the operator changes one of the two.
@@ -209,7 +221,7 @@ Its neighbors hear nothing from it meanwhile. Their bindings of it go down at th
 It **starts** once its device is open and configured with the medium's parameters. A start either resumes or is fresh (Conventions).
 
 **A resume** is a start after a stop, with the node still running and the interface still the same link (A settings change, below). Its neighbors see no restart:
-- **It takes no boot epoch and writes no counter.** Its epoch and its sequence number go on from where they stopped. It sent nothing while stopped, so no (epoch, sequence) names two transfers, and the persisted counter is already at or past every epoch it used (Conventions).
+- **It takes no boot epoch and writes no counter.** Its address, its epoch, and its sequence number go on from where they stopped. It sent nothing while stopped, so no (epoch, sequence) names two transfers, and the persisted counter is already at or past every epoch it used (Conventions).
 - **Its kept bindings are up again,** each heard as of the start, with no silent give-up counted, and the datagram link to each neighbor comes up ([net.md](net.md), LinkHello, "Link-up"): routes through the neighbors count again and what is owed to them goes out. A kept binding is not proof the neighbor still hears this interface. One whose neighbor is gone, or has dropped its own binding of this interface, goes down at the second silent give-up in a row, like any other (Sending, "Giving up").
 - **Its hello timer starts as at any start** ([net.md](net.md), LinkHello, "When it is sent", reset 1), so its LinkHello goes out soon after, at the epoch it kept. A neighbor that still holds this interface's binding up takes that hello as a repeat: nothing changes there, and frames go both ways from the moment of the start. A neighbor whose binding went down during the stop brings it up on that hello, or on the first frame addressed to it (Liveness). A neighbor that dropped the binding after 3*P* of silence binds afresh on it and answers (reset 2); a first binding drops no offers.
 - **Late answers name nothing.** Feedback or a Reply for a transfer that ended at the stop finds no transfer in flight and no reply awaited, and changes no outcome (Sending; Replies, "Taking one").
@@ -219,7 +231,7 @@ The device is only a modem: the address, the keys, the epoch and the sequence co
 
 A resume refuses no replay. The epoch doesn't move, so frames recorded before the stop are frames of the current epoch, replayable like any other within it ([net.md](net.md), Known gaps). In the other direction the interface kept its memory of finished transfers, so it takes nothing again that it wouldn't have without the stop.
 
-**A fresh start** is the first start since the node started, or the first after a settings change that made the interface a different link. It is as after a restart: the interface takes a new boot epoch from the persisted counter, writing the counter (Conventions), starts its sequence at 0 with no bindings, and starts its hello timer (reset 1). Its neighbors see a later epoch than the one they bound, so they rebind it, or bind it afresh if silence already dropped the binding; they drop its offers ([net.md](net.md), Routing, "A restarted neighbor") and reset their own timers (reset 2). A node restart keeps no link state: every interface of a restarted node starts afresh, since its route table and its sequence counters are gone and its neighbors must learn that. An interface whose device is missing when the node starts starts stopped, and takes no epoch until it starts.
+**A fresh start** is the first start since the node started, or the first after a settings change that made the interface a different link. It is as after a restart: the interface takes a new boot epoch from the persisted counter, writing the counter (Conventions), draws a fresh uniformly random 2-byte address if none is explicitly configured (avoiding collisions with other local interfaces on the same medium), starts its sequence at 0 with no bindings, and starts its hello timer (reset 1). Its neighbors see a later epoch than the one they bound, so they rebind it, or bind it afresh if silence already dropped the binding; they drop its offers ([net.md](net.md), Routing, "A restarted neighbor") and reset their own timers (reset 2). A node restart keeps no link state: every interface of a restarted node starts afresh, since its route table and its sequence counters are gone and its neighbors must learn that. An interface whose device is missing when the node starts starts stopped, and takes no epoch until it starts.
 
 **Retrying.** A stopped interface tries to open and configure its device again after a delay. A try that fails before the device is configured is a failed try, not an error that stops the node. The delay is 1 s after the first stop, doubling after each try that fails and each stop that comes before the delay resets, up to 30 s. It goes back to 1 s only once the interface has stayed started for Imin: by then its LinkHello has gone out. A device that keeps failing soon after it opens starts at most every 30 s plus however long it stays up.
 
@@ -245,11 +257,11 @@ A resume refuses no replay. The epoch doesn't move, so frames recorded before th
 
 [`crates/mesh-link/tests/vectors.txt`](../crates/mesh-link/tests/vectors.txt) holds, one per line:
 
-- `frame`: valid frames, each preceded by a comment with its fields;
-- `sealed`: frames with their tag, including a 324-byte and a 600-byte message split into LoRa frames;
+- `frame`: valid plaintext frames, each preceded by a comment with its fields;
+- `sealed`: SIV-encrypted frames (`ciphertext || tag`) under `key`, including a 324-byte and a 600-byte message split into LoRa frames;
 - `bad-frame`: byte strings a decoder must refuse;
-- `bad-seal`: byte strings the tag check must refuse;
+- `bad-seal`: byte strings the v2 SIV decrypt / tag check must refuse;
 - `pair-key`: the X25519 public keys and the pair key of alice and bob on the file's link key, from the seeds in [`crates/mesh-core/tests/vectors.txt`](../crates/mesh-core/tests/vectors.txt). An implementation must get it from either side's seed;
-- `reply`: Reply frames from bob to alice, sealed with the reply key for the five message bytes `68656c6c6f`. Probe and Pong vectors use the pair key directly.
+- `reply`: Reply frames from bob to alice, SIV-encrypted under `key` and authenticated with the reply key for the five message bytes `68656c6c6f`. Probe and Pong vectors authenticate with the pair key under the same outer `key` SIV encryption.
 
 The first line that isn't a comment is the link key used for every other tag in the file.

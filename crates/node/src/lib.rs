@@ -19,6 +19,8 @@ pub mod invite;
 pub mod iostat;
 pub mod migrate;
 pub mod persist;
+#[cfg(feature = "push")]
+pub mod push;
 pub mod quic;
 pub mod store;
 #[cfg(feature = "at-rest")]

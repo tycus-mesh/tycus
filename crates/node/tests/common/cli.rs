@@ -163,13 +163,6 @@ impl Net {
         std::fs::write(&conf, text).unwrap();
     }
 
-    pub fn approve_mailbox_group(&mut self, mailbox: &str, tag: &str, admin: &str) {
-        self.kill(mailbox);
-        self.configure(mailbox, &format!("mailbox_allow {tag}\n"));
-        self.start(mailbox);
-        self.wait_up(admin, mailbox);
-    }
-
     pub fn start(&mut self, name: &str) {
         self.start_env(name, &[]);
     }

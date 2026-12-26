@@ -113,6 +113,53 @@ impl<T: Transport> Daemon<T> {
         self.network.read().expect("network lock").clone()
     }
 
+    /// What this node's own `Announce` carries: its services, and — when
+    /// `public` is configured and this node is either the origination node
+    /// (0-byte cred) or holds an unrevoked depth-1 `MAY_GATEWAY` credential
+    /// (70-byte compact cred) — its public address (spec/enroll.md §6;
+    /// spec/net.md, Announce).
+    pub(super) fn announce_offer(
+        &self,
+    ) -> (Option<mesh_core::Host>, Vec<String>, Option<Credential>) {
+        let services = self.cfg.services.clone();
+        let Some(addr) = self.cfg.public.clone() else {
+            return (None, services, None);
+        };
+        let Some(net) = self.network() else {
+            warn!(
+                "public address {addr} is configured, but this node belongs to no network yet; \
+                 not announcing as a gateway until enrolled with --gateway"
+            );
+            return (None, services, None);
+        };
+        if net.origination == self.key.public() {
+            return (Some(addr), services, None);
+        }
+        if self
+            .engine
+            .state
+            .node
+            .net_revoked
+            .contains_key(&self.engine.state.node.id)
+        {
+            warn!(
+                "public address {addr} is configured, but this node has been revoked from the \
+                 network; not announcing as a gateway"
+            );
+            return (None, services, None);
+        }
+        if let [c] = net.chain.as_slice()
+            && c.flags & cred::MAY_GATEWAY != 0
+        {
+            return (Some(addr), services, Some(*c));
+        }
+        warn!(
+            "public address {addr} is configured, but this node lacks a MAY_GATEWAY credential; \
+             not announcing as a gateway (re-enroll with `node invite --gateway`)"
+        );
+        (None, services, None)
+    }
+
     /// Whether this node may issue an invitation whose credential carries
     /// `flags`: the origination node may set any; a network admin (one
     /// credential, with *may add*) only none.
@@ -328,6 +375,24 @@ impl<T: Transport> Daemon<T> {
                 "this node already belongs to another network"
             );
         }
+        if let (Some(addr), [c]) = (&self.cfg.public, chain.as_slice())
+            && c.flags & cred::MAY_GATEWAY != 0
+        {
+            let len = mesh_core::msg::Announce {
+                seq: 0,
+                addr: Some(addr.clone()),
+                services: self.cfg.services.clone(),
+                gateway_cred: Some(cred::encode_compact(c)),
+                metric: 0,
+            }
+            .message_len()?;
+            ensure!(
+                len <= mesh_core::msg::MAX_ANNOUNCE_LEN,
+                "the services, public address, and gateway credential make a {len}-byte announce, \
+                 above {} (spec/net.md, Announce): shorten public or offer fewer services",
+                mesh_core::msg::MAX_ANNOUNCE_LEN
+            );
+        }
         let id = token.issuer_id();
         // The host we just reached it at; its own view of its address may
         // be a LAN or unspecified one (spec/enroll.md §4).
@@ -369,7 +434,13 @@ impl<T: Transport> Daemon<T> {
             })
         })?;
         *self.network.write().expect("network lock") = Some(Network { origination, chain });
+        #[cfg(feature = "blobs")]
+        self.blobs.reset_pool(b"reenrolled");
         self.engine.origination = Some(origination);
+        let (addr, services, gw_cred) = self.announce_offer();
+        self.step(None, |n, env| {
+            n.set_announce(env, addr, services, gw_cred.as_ref())
+        })?;
         let issuer = mesh_core::NodeId(id);
         self.issuer_id = Some(issuer);
         self.last_issuer_hop = self.engine.state.node.routes.get(&issuer).copied();

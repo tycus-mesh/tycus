@@ -1,11 +1,14 @@
 import AVFoundation
+import BackgroundTasks
 import Flutter
 import UIKit
+import UserNotifications
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var videoTranscoder: VideoTranscoder?
   private var vaultKeychain: VaultKeychain?
+  private var notificationsBridge: IosNotificationsBridge?
   private var securityChannel: FlutterMethodChannel?
 
   override func application(
@@ -23,6 +26,13 @@ import UIKit
     var noBackup = URLResourceValues()
     noBackup.isExcludedFromBackup = true
     try! support.setResourceValues(noBackup)
+    // Forward notification presentation and tap callbacks to registered
+    // Flutter plugins (flutter_local_notifications).
+    UNUserNotificationCenter.current().delegate = self
+    // Apple requires BGTaskScheduler registration before launch completes.
+    BackgroundRefreshCoordinator.shared.register()
+    // Request the APNs device token at startup (does not prompt the user).
+    IosPushBridge.shared.registerForRemoteNotifications()
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
@@ -34,10 +44,14 @@ import UIKit
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "TycusShare") {
       IncomingShare.shared.attach(messenger: registrar.messenger())
     }
-    vaultKeychain = VaultKeychain(messenger: engineBridge.applicationRegistrar.messenger())
+    let messenger = engineBridge.applicationRegistrar.messenger()
+    vaultKeychain = VaultKeychain(messenger: messenger)
+    notificationsBridge = IosNotificationsBridge(messenger: messenger)
+    BackgroundRefreshCoordinator.shared.attach(messenger: messenger)
+    IosPushBridge.shared.attach(messenger: messenger)
     let channel = FlutterMethodChannel(
       name: "tycus/security",
-      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+      binaryMessenger: messenger
     )
     securityChannel = channel
     channel.setMethodCallHandler { call, result in
@@ -80,6 +94,79 @@ import UIKit
       return true
     }
     return super.application(app, open: url, options: options)
+  }
+
+  override func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    willPresent notification: UNNotification,
+    withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+  ) {
+    if notification.request.trigger is UNPushNotificationTrigger {
+      // Suppress generic remote APNs banners while in foreground; the live
+      // QUIC loop and local notification watcher handle foreground alerts.
+      completionHandler([])
+      return
+    }
+    super.userNotificationCenter(
+      center,
+      willPresent: notification,
+      withCompletionHandler: completionHandler
+    )
+  }
+
+  override func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    didReceive response: UNNotificationResponse,
+    withCompletionHandler completionHandler: @escaping () -> Void
+  ) {
+    if response.notification.request.trigger is UNPushNotificationTrigger {
+      // Remote APNs banners are generic wake-ups; invoke the completion
+      // handler directly so iOS does not warn when flutter_local_notifications
+      // ignores non-local notification payloads.
+      completionHandler()
+      return
+    }
+    super.userNotificationCenter(
+      center,
+      didReceive: response,
+      withCompletionHandler: completionHandler
+    )
+  }
+
+  override func application(
+    _ application: UIApplication,
+    didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+  ) {
+    IosPushBridge.shared.didRegister(deviceToken: deviceToken)
+    super.application(
+      application,
+      didRegisterForRemoteNotificationsWithDeviceToken: deviceToken
+    )
+  }
+
+  override func application(
+    _ application: UIApplication,
+    didFailToRegisterForRemoteNotificationsWithError error: Error
+  ) {
+    IosPushBridge.shared.didFailToRegister(error: error)
+    super.application(
+      application,
+      didFailToRegisterForRemoteNotificationsWithError: error
+    )
+  }
+
+  override func application(
+    _ application: UIApplication,
+    didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+    fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+  ) {
+    if application.applicationState == .active {
+      completionHandler(.noData)
+      return
+    }
+    BackgroundRefreshCoordinator.shared.runRemoteNotificationRefresh(
+      completionHandler: completionHandler
+    )
   }
 }
 
@@ -311,5 +398,431 @@ private final class VideoTranscoder {
       let data = UIImage(cgImage: cgImg).jpegData(compressionQuality: 0.8)
     else { return }
     try? data.write(to: posterURL, options: .atomic)
+  }
+}
+
+/// Native iOS bridge on MethodChannel `tycus/notifications`: permission
+/// queries/prompts, Settings deep-link, badge updates, and `BGAppRefreshTask`
+/// scheduling/cancellation.
+private final class IosNotificationsBridge {
+  private let channel: FlutterMethodChannel
+
+  init(messenger: FlutterBinaryMessenger) {
+    channel = FlutterMethodChannel(name: "tycus/notifications", binaryMessenger: messenger)
+    channel.setMethodCallHandler { [weak self] call, result in
+      self?.handle(call, result: result)
+    }
+  }
+
+  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "allowed":
+      UNUserNotificationCenter.current().getNotificationSettings { settings in
+        let ok: Bool
+        switch settings.authorizationStatus {
+        case .authorized, .provisional, .ephemeral:
+          ok = true
+        case .notDetermined, .denied:
+          ok = false
+        @unknown default:
+          ok = false
+        }
+        DispatchQueue.main.async {
+          result(ok)
+        }
+      }
+
+    case "canAskAgain":
+      UNUserNotificationCenter.current().getNotificationSettings { settings in
+        let canAsk = settings.authorizationStatus == .notDetermined
+        DispatchQueue.main.async {
+          result(canAsk)
+        }
+      }
+
+    case "request":
+      UNUserNotificationCenter.current().requestAuthorization(
+        options: [.alert, .badge, .sound]
+      ) { granted, error in
+        DispatchQueue.main.async {
+          if let error = error {
+            result(
+              FlutterError(
+                code: "NOTIFICATION_AUTH_ERROR",
+                message: error.localizedDescription,
+                details: nil
+              )
+            )
+          } else {
+            result(granted)
+          }
+        }
+      }
+
+    case "openSettings":
+      DispatchQueue.main.async {
+        let primaryString: String
+        if #available(iOS 16.0, *) {
+          primaryString = UIApplication.openNotificationSettingsURLString
+        } else {
+          primaryString = UIApplication.openSettingsURLString
+        }
+        guard let url = URL(string: primaryString) else {
+          result(nil)
+          return
+        }
+        UIApplication.shared.open(url, options: [:]) { success in
+          if !success,
+            let fallback = URL(string: UIApplication.openSettingsURLString),
+            fallback != url
+          {
+            UIApplication.shared.open(fallback, options: [:]) { _ in
+              DispatchQueue.main.async {
+                result(nil)
+              }
+            }
+          } else {
+            DispatchQueue.main.async {
+              result(nil)
+            }
+          }
+        }
+      }
+
+    case "scheduleBackgroundRefresh":
+      BackgroundRefreshCoordinator.shared.enableAndSchedule()
+      result(nil)
+
+    case "cancelBackgroundRefresh":
+      BackgroundRefreshCoordinator.shared.disableAndCancel()
+      result(nil)
+
+    case "setBadgeCount":
+      let rawCount = (call.arguments as? NSNumber)?.intValue ?? 0
+      let count = max(0, rawCount)
+      if #available(iOS 16.0, *) {
+        UNUserNotificationCenter.current().setBadgeCount(count) { error in
+          DispatchQueue.main.async {
+            result(error == nil)
+          }
+        }
+      } else {
+        DispatchQueue.main.async {
+          UIApplication.shared.applicationIconBadgeNumber = count
+          result(true)
+        }
+      }
+
+    case "clearDeliveredNotifications":
+      UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+      result(nil)
+
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+}
+
+/// Coordinates periodic iOS `BGAppRefreshTask` wakeups with the running Flutter
+/// engine over MethodChannel `tycus/background`.
+///
+/// Phase 1 scopes background refresh to warm-suspended wakes where the Flutter
+/// engine and Rust node are already running in memory: on a cold headless wake
+/// after OS termination, `channel` is `nil` and the task completes cleanly
+/// without rescheduling (avoiding repeated failed cold wakes under DAS until
+/// APNs push support lands).
+final class BackgroundRefreshCoordinator {
+  static let shared = BackgroundRefreshCoordinator()
+
+  private static let taskIdentifier = "com.circuitdojo.tycus.refresh"
+  private static let channelName = "tycus/background"
+  private static let refreshInterval: TimeInterval = 15 * 60
+  private static let safetyTimeout: TimeInterval = 18
+
+  // Accessed exclusively on `DispatchQueue.main`.
+  private var registered = false
+  private var enabled = false
+  private var channel: FlutterMethodChannel?
+  private var refreshGeneration: Int = 0
+  private var cancelActiveRefresh: (() -> Void)?
+  private var handoffActiveRefresh: (() -> Void)?
+
+  private init() {}
+
+  /// Registers the `BGAppRefreshTask` launch handler during app startup.
+  func register() {
+    dispatchPrecondition(condition: .onQueue(.main))
+    guard !registered else { return }
+    registered = true
+    _ = BGTaskScheduler.shared.register(
+      forTaskWithIdentifier: Self.taskIdentifier,
+      using: nil
+    ) { [weak self] task in
+      guard let self = self, let refreshTask = task as? BGAppRefreshTask else {
+        task.setTaskCompleted(success: false)
+        return
+      }
+      self.handle(task: refreshTask)
+    }
+  }
+
+  /// Attaches the Flutter binary messenger once the implicit engine initializes.
+  func attach(messenger: FlutterBinaryMessenger) {
+    dispatchPrecondition(condition: .onQueue(.main))
+    channel = FlutterMethodChannel(name: Self.channelName, binaryMessenger: messenger)
+  }
+
+  func enableAndSchedule() {
+    onMain {
+      self.enabled = true
+      self.submitRequest()
+    }
+  }
+
+  func disableAndCancel() {
+    onMain {
+      self.enabled = false
+      self.cancelActiveRefresh?()
+      BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskIdentifier)
+    }
+  }
+
+  func scheduleIfEnabled() {
+    onMain {
+      guard self.enabled else { return }
+      self.submitRequest()
+    }
+  }
+
+  /// Triggers a bounded background sync in response to a remote APNs
+  /// notification (`content-available: 1`). Guarantees `completionHandler` is
+  /// invoked exactly once within `safetyTimeout`.
+  func runRemoteNotificationRefresh(
+    completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+  ) {
+    onMain {
+      guard UIApplication.shared.applicationState != .active else {
+        completionHandler(.noData)
+        return
+      }
+      guard let channel = self.channel else {
+        completionHandler(.noData)
+        return
+      }
+      // Hand off any active wake without sending `cancelRefresh` so Dart
+      // extends its timer instead of tearing down or rebinding QUIC.
+      self.handoffActiveRefresh?()
+      self.refreshGeneration += 1
+      let generation = self.refreshGeneration
+      var completed = false
+      var timeoutWork: DispatchWorkItem?
+
+      func complete(_ result: UIBackgroundFetchResult) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard !completed else { return }
+        completed = true
+        timeoutWork?.cancel()
+        timeoutWork = nil
+        if self.refreshGeneration == generation {
+          self.cancelActiveRefresh = nil
+          self.handoffActiveRefresh = nil
+        }
+        completionHandler(result)
+      }
+
+      let cancelAndFinish: () -> Void = {
+        guard !completed else { return }
+        channel.invokeMethod("cancelRefresh", arguments: nil)
+        complete(.noData)
+      }
+      self.cancelActiveRefresh = cancelAndFinish
+      self.handoffActiveRefresh = {
+        complete(.newData)
+      }
+
+      let work = DispatchWorkItem {
+        cancelAndFinish()
+      }
+      timeoutWork = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + Self.safetyTimeout, execute: work)
+
+      channel.invokeMethod("refresh", arguments: nil) { response in
+        DispatchQueue.main.async {
+          let ok = (response as? Bool) ?? false
+          complete(ok ? .newData : .noData)
+        }
+      }
+    }
+  }
+
+  private func onMain(_ work: @escaping () -> Void) {
+    if Thread.isMainThread {
+      work()
+    } else {
+      DispatchQueue.main.async(execute: work)
+    }
+  }
+
+  private func submitRequest() {
+    dispatchPrecondition(condition: .onQueue(.main))
+    let request = BGAppRefreshTaskRequest(identifier: Self.taskIdentifier)
+    request.earliestBeginDate = Date(timeIntervalSinceNow: Self.refreshInterval)
+    do {
+      try BGTaskScheduler.shared.submit(request)
+    } catch {
+      // Expected on the iOS Simulator or when Background App Refresh is
+      // disabled in Settings; never treat as fatal.
+    }
+  }
+
+  private func handle(task: BGAppRefreshTask) {
+    DispatchQueue.main.async {
+      guard self.enabled, let channel = self.channel else {
+        task.setTaskCompleted(success: false)
+        return
+      }
+      self.handoffActiveRefresh?()
+      self.refreshGeneration += 1
+      let generation = self.refreshGeneration
+      var completed = false
+      var timeoutWork: DispatchWorkItem?
+
+      func complete(_ success: Bool) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard !completed else { return }
+        completed = true
+        timeoutWork?.cancel()
+        timeoutWork = nil
+        task.expirationHandler = nil
+        if self.refreshGeneration == generation {
+          self.cancelActiveRefresh = nil
+          self.handoffActiveRefresh = nil
+        }
+        task.setTaskCompleted(success: success)
+      }
+
+      // Schedule the next refresh before running this one so an expiration or
+      // timeout does not break the periodic cadence.
+      self.submitRequest()
+
+      let cancelAndFinish: () -> Void = {
+        guard !completed else { return }
+        channel.invokeMethod("cancelRefresh", arguments: nil)
+        complete(false)
+      }
+      self.cancelActiveRefresh = cancelAndFinish
+      self.handoffActiveRefresh = {
+        complete(true)
+      }
+
+      task.expirationHandler = {
+        DispatchQueue.main.async {
+          cancelAndFinish()
+        }
+      }
+
+      let work = DispatchWorkItem {
+        cancelAndFinish()
+      }
+      timeoutWork = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + Self.safetyTimeout, execute: work)
+
+      channel.invokeMethod("refresh", arguments: nil) { response in
+        DispatchQueue.main.async {
+          let ok = (response as? Bool) ?? false
+          complete(ok)
+        }
+      }
+    }
+  }
+}
+
+/// Native iOS bridge on MethodChannel `tycus/push`: registers for APNs device
+/// tokens, caches the latest `(token, sandbox)` in memory until Flutter
+/// attaches, and forwards token updates to Flutter without logging the token.
+final class IosPushBridge {
+  static let shared = IosPushBridge()
+
+  private static let channelName = "tycus/push"
+
+  private static var isSandbox: Bool {
+    #if DEBUG
+      return true
+    #else
+      return false
+    #endif
+  }
+
+  // Accessed exclusively on `DispatchQueue.main`.
+  private var channel: FlutterMethodChannel?
+  private var latestToken: String?
+  private var latestSandbox: Bool = isSandbox
+
+  private init() {}
+
+  func attach(messenger: FlutterBinaryMessenger) {
+    dispatchPrecondition(condition: .onQueue(.main))
+    let ch = FlutterMethodChannel(name: Self.channelName, binaryMessenger: messenger)
+    channel = ch
+    ch.setMethodCallHandler { [weak self] call, result in
+      self?.handle(call, result: result)
+    }
+  }
+
+  func registerForRemoteNotifications() {
+    onMain {
+      UIApplication.shared.registerForRemoteNotifications()
+    }
+  }
+
+  func didRegister(deviceToken: Data) {
+    let token = deviceToken.map { String(format: "%02x", $0) }.joined()
+    let sandbox = Self.isSandbox
+    onMain {
+      self.latestToken = token
+      self.latestSandbox = sandbox
+      self.channel?.invokeMethod(
+        "onToken",
+        arguments: [
+          "token": token,
+          "sandbox": sandbox,
+        ]
+      )
+    }
+  }
+
+  func didFailToRegister(error: Error) {
+    // Non-fatal: expected on the iOS Simulator or before APNs entitlement is
+    // provisioned. Never log any device token.
+    NSLog("Tycus APNs registration failed: %@", error.localizedDescription)
+  }
+
+  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "register":
+      registerForRemoteNotifications()
+      result(nil)
+    case "getToken":
+      onMain {
+        if let token = self.latestToken {
+          result([
+            "token": token,
+            "sandbox": self.latestSandbox,
+          ])
+        } else {
+          result(nil)
+        }
+      }
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func onMain(_ work: @escaping () -> Void) {
+    if Thread.isMainThread {
+      work()
+    } else {
+      DispatchQueue.main.async(execute: work)
+    }
   }
 }

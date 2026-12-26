@@ -315,6 +315,7 @@ void main() {
                 attachment: _photoAttachment(blobId: blobId),
                 atS: 1700000000,
                 originTag: 'c1',
+                reactions: const [],
               ),
             ],
           };
@@ -378,6 +379,7 @@ void main() {
                 attachment: attachment,
                 atS: 1700000000,
                 originTag: 'c1',
+                reactions: const [],
               ),
           ],
         };
@@ -414,6 +416,7 @@ void main() {
                 attachment: _photoAttachment(blobId: blobId),
                 atS: 1700000000,
                 originTag: 'c1',
+                reactions: const [],
               ),
             ],
           };
@@ -471,6 +474,69 @@ void main() {
       await tester.pumpAndSettle();
       expect(f.calls, contains('mediaCacheClear'));
       expect(find.text('Empty (limit 512 MB)'), findsOneWidget);
+    });
+  });
+
+  group('AutoDownloadQueue', () {
+    test('caps concurrency at maxConcurrent, drains in FIFO order, and '
+        'releases slots on skipped tasks and errors', () async {
+      final queue = AutoDownloadQueue(maxConcurrent: 4);
+      final gates = List<Completer<void>>.generate(10, (_) => Completer());
+      final started = <int>[];
+      var inFlight = 0;
+      var peak = 0;
+
+      final futures = <Future<void>>[];
+      for (var i = 0; i < 10; i++) {
+        final index = i;
+        futures.add(
+          queue
+              .run(
+                () async {
+                  started.add(index);
+                  inFlight++;
+                  if (inFlight > peak) peak = inFlight;
+                  try {
+                    await gates[index].future;
+                    if (index == 1) {
+                      throw StateError('transient download failure');
+                    }
+                  } finally {
+                    inFlight--;
+                  }
+                },
+                // Task #5 was cancelled/unmounted before its turn arrived.
+                shouldRun: () => index != 5,
+              )
+              .catchError((_) {}),
+        );
+      }
+
+      // Immediately: first 4 are active, remaining 6 are queued.
+      expect(started, [0, 1, 2, 3]);
+      expect(queue.activeCount, 4);
+      expect(queue.queuedCount, 6);
+
+      // Complete task 0 -> starts task 4.
+      gates[0].complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(started, [0, 1, 2, 3, 4]);
+
+      // Fail task 1 -> skips task 5 (shouldRun=false) and immediately starts 6.
+      gates[1].complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(started, [0, 1, 2, 3, 4, 6]);
+
+      // Complete remaining gates -> drains 7, 8, 9 in FIFO order.
+      for (var i = 2; i < 10; i++) {
+        if (!gates[i].isCompleted) gates[i].complete();
+      }
+      await Future.wait(futures);
+
+      expect(started, [0, 1, 2, 3, 4, 6, 7, 8, 9]);
+      expect(peak, 4);
+      expect(queue.activeCount, 0);
+      expect(queue.queuedCount, 0);
     });
   });
 }

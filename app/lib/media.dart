@@ -3,6 +3,7 @@
 library;
 
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:audioplayers/audioplayers.dart' as ap;
@@ -674,5 +675,53 @@ class VoicePlayerController extends ChangeNotifier {
     _completeSub?.cancel();
     _playback.dispose();
     super.dispose();
+  }
+}
+
+/// Bounded FIFO concurrency gate for automatic attachment downloads (photos
+/// and voice notes). Keeps background auto-downloads within a subset of the
+/// daemon's `MAX_TRANSFERS_PER_APP` budget so opening a chat with many unread
+/// media items downloads all of them in order while leaving slots free for
+/// manual tap-to-download and uploads.
+class AutoDownloadQueue {
+  AutoDownloadQueue({this.maxConcurrent = 4}) : assert(maxConcurrent > 0);
+
+  final int maxConcurrent;
+  int _active = 0;
+  final Queue<Completer<void>> _waiters = Queue<Completer<void>>();
+
+  /// Number of auto-downloads currently executing.
+  @visibleForTesting
+  int get activeCount => _active;
+
+  /// Number of auto-downloads currently waiting for a slot.
+  @visibleForTesting
+  int get queuedCount => _waiters.length;
+
+  /// Acquires a concurrency slot in FIFO order and runs [task]. If [shouldRun]
+  /// returns `false` once a slot becomes available (e.g. the widget unmounted
+  /// or the attachment was already downloaded manually), the slot is released
+  /// immediately without calling [task].
+  Future<void> run(
+    Future<void> Function() task, {
+    bool Function()? shouldRun,
+  }) async {
+    if (_active >= maxConcurrent) {
+      final gate = Completer<void>();
+      _waiters.addLast(gate);
+      await gate.future;
+    } else {
+      _active++;
+    }
+    try {
+      if (shouldRun != null && !shouldRun()) return;
+      await task();
+    } finally {
+      if (_waiters.isNotEmpty) {
+        _waiters.removeFirst().complete();
+      } else {
+        _active--;
+      }
+    }
   }
 }

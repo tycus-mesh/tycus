@@ -11,10 +11,12 @@ use std::time::Duration;
 use common::fake::Fake;
 use common::{Cluster, data_dir, listen_of, message, status, wait_until};
 use identity::NodeKey;
-use mesh_core::config::MAX_ROUTES;
+use mesh_core::cred::{self, Credential, MAY_GATEWAY};
 use mesh_core::msg::{Announce, Dest, Kind, WITHDRAWN};
-use mesh_core::{Host, NodeId, msg_id};
+use mesh_core::{Host, NodeId, Refusal, msg_id};
 use node::config::hex;
+use node::crypto::KeySigner;
+use node::hop::HopReply;
 use node_testkit::reserve_port;
 
 fn id(c: &Cluster, n: &str) -> NodeId {
@@ -60,7 +62,9 @@ fn assert_no_link_state(c: &Cluster, on: &str, link: &str) {
 }
 
 /// Make `name` a gateway at its own listen address, offering `services`.
-fn gateway(c: &Cluster, name: &str, services: &[&str]) {
+/// Grants `MAY_GATEWAY` when `name` is not the origination node.
+fn gateway(c: &mut Cluster, name: &str, services: &[&str]) {
+    c.set_cred_flags(name, MAY_GATEWAY);
     let mut lines = format!("public {}\n", listen_of(c, name));
     for s in services {
         lines += &format!("service {s}\n");
@@ -78,9 +82,9 @@ fn a_node_dials_two_gateways_and_resolves_services() {
         &[("o", "g1"), ("o", "g2"), ("g2", "g3"), ("o", "n")],
         "cachedref",
     );
-    gateway(&c, "g1", &["gateway", "echo"]);
-    gateway(&c, "g2", &["gateway"]);
-    gateway(&c, "g3", &["gateway", "echo"]);
+    gateway(&mut c, "g1", &["gateway", "echo"]);
+    gateway(&mut c, "g2", &["gateway"]);
+    gateway(&mut c, "g3", &["gateway", "echo"]);
     c.configure("o", "service home\n");
     for name in ["o", "g1", "g2", "g3"] {
         c.start(name);
@@ -198,7 +202,7 @@ fn a_gateway_that_refuses_the_link_as_configured_on_both_sides_is_deselected() {
         &[("o", "g"), ("o", "n")],
         "cachedref",
     );
-    gateway(&c, "g", &[]);
+    gateway(&mut c, "g", &[]);
     let lo = IpAddr::from([127, 0, 0, 1]);
     let nowhere = SocketAddr::new(lo, reserve_port(lo));
     c.configure(
@@ -234,6 +238,7 @@ fn a_gateway_at_another_nodes_port_is_refused_for_a_period() {
         &[("o", "g"), ("o", "n")],
         "cachedref",
     );
+    c.set_cred_flags("g", MAY_GATEWAY);
     c.configure("g", &format!("public {}\n", listen_of(&c, "o")));
     c.start_all();
     let link = gateway_link(&c, "g");
@@ -261,6 +266,7 @@ fn an_unreachable_gateway_backs_off_and_fails_over_to_another() {
     );
     let lo = IpAddr::from([127, 0, 0, 1]);
     let nowhere = SocketAddr::new(lo, reserve_port(lo));
+    c.set_cred_flags("g1", MAY_GATEWAY);
     c.configure("g1", &format!("public {nowhere}\n"));
     c.configure("n", "gateways 1\n");
     c.start("o");
@@ -286,7 +292,7 @@ fn an_unreachable_gateway_backs_off_and_fails_over_to_another() {
     assert_no_link_state(&c, "n", &link1);
 
     // Bring up a healthy gateway g2: n immediately selects and connects to it.
-    gateway(&c, "g2", &["gateway"]);
+    gateway(&mut c, "g2", &["gateway"]);
     c.start("g2");
     let link2 = gateway_link(&c, "g2");
     wait_until("n connects to healthy g2", Duration::from_secs(30), || {
@@ -305,6 +311,7 @@ fn a_gateway_at_a_name_is_looked_up_and_dialed() {
         "cachedref",
     );
     let port = listen_of(&c, "g").port();
+    c.set_cred_flags("g", MAY_GATEWAY);
     c.configure("g", &format!("public localhost:{port}\nservice gateway\n"));
     c.start_all();
     let link = gateway_link(&c, "g");
@@ -354,6 +361,7 @@ fn skipped_on_unreachable(public: &str) {
         &[("o", "g"), ("o", "n")],
         "cachedref",
     );
+    c.set_cred_flags("g", MAY_GATEWAY);
     c.configure("g", &format!("public {public}\n"));
     c.start_all();
     let link = gateway_link(&c, "g");
@@ -390,7 +398,7 @@ fn gateways_off_dials_none() {
         &[("o", "g"), ("o", "n")],
         "cachedref",
     );
-    gateway(&c, "g", &["gateway"]);
+    gateway(&mut c, "g", &["gateway"]);
     c.configure("n", "gateways 0\n");
     c.start_all();
     let mut cn = c.client("n");
@@ -405,107 +413,153 @@ fn gateways_off_dials_none() {
 }
 
 #[test]
-fn made_up_gateway_origins_leave_no_links_readiness_or_sqlite_rows() {
-    // Regression test for security review N27: an admitted member `m` sends
-    // two waves (`2 * MAX_ROUTES - 1 = 2,047`) of made-up gateway origins
-    // through gateway `o` to leaf `n` (which has 1 free gateway slot).
+fn made_up_and_unauthorized_gateway_announces_are_refused_at_ingress() {
+    // Uncredentialed made-up origins and standard enrolled nodes (without
+    // MAY_GATEWAY) announcing a public address (IP or DNS name) are refused
+    // at Announce ingress (Unauthorized) and never enter route tables,
+    // trigger DNS lookups, receive QUIC dials, or consume gateway slots.
     let mut c = Cluster::new_with(
         common::NODE_BIN,
-        &["o", "m", "g", "n"],
-        &[("o", "m"), ("o", "g"), ("o", "n")],
+        &["o", "m", "std", "g", "n"],
+        &[("o", "m"), ("o", "std"), ("o", "g"), ("o", "n")],
         "cachedref",
         "slack 0\nsweep 1\n",
     );
-    gateway(&c, "o", &["gateway"]);
+    // Origination node `o` is a gateway (0-byte cred); `std` configures
+    // `public` without MAY_GATEWAY so its daemon warns and omits `addr`.
+    gateway(&mut c, "o", &["gateway"]);
+    c.configure(
+        "std",
+        &format!("public {}\nservice stdsvc\n", listen_of(&c, "std")),
+    );
     c.start("o");
+    c.start("std");
     c.start("n");
     let m = Fake::new(&c, "m");
     m.connect(&c, "o");
 
-    let (o_id, n_id) = (id(&c, "o"), id(&c, "n"));
+    let (o_id, std_id, n_id) = (id(&c, "o"), id(&c, "std"), id(&c, "n"));
     wait_until(
-        "o and n settle neighbor routes",
+        "o and n settle baseline routes",
         Duration::from_secs(15),
         || {
             let o_routes = c.client("o").status().unwrap().routes;
             c.client("n").resolve("gateway").unwrap() == Some(o_id)
+                && c.client("n").resolve("stdsvc").unwrap() == Some(std_id)
                 && o_routes.iter().any(|(d, _)| *d == m.id)
+                && o_routes.iter().any(|(d, _)| *d == std_id)
                 && o_routes.iter().any(|(d, _)| *d == n_id)
         },
     );
+    // `std` logged a warning and did not announce its public address; `n` never dialed it.
+    let std_log = std::fs::read_to_string(data_dir(&c, "std").join("node.log")).unwrap();
+    assert!(
+        std_log.contains("lacks a MAY_GATEWAY credential"),
+        "{std_log}"
+    );
+    assert_no_link_state(&c, "n", &gateway_link(&c, "std"));
+
     let baseline_peers = c.client("n").peers().unwrap();
     let baseline_readiness = status(&c, "n").readiness.peers.len();
-    assert_eq!(baseline_peers.len(), 1);
+    let baseline_o_routes = c.client("o").status().unwrap().routes.len();
+    let baseline_n_routes = c.client("n").status().unwrap().routes.len();
 
-    // Unreachable IPv6 address on an IPv4 listener fails immediately without
-    // consuming host DNS or hitting o's per-IP admission limiter.
-    let unreachable: Host = "[2001:db8::1]:4433".parse().unwrap();
-    let payload = Announce {
-        seq: 1,
-        addr: Some(unreachable),
-        services: Vec::new(),
-        metric: 10,
+    // 1. Made-up origins announcing an IP and a DNS name (without cred and with
+    //    a forged self-signed cred) are all refused as Unauthorized by `o`.
+    let bad_ip: Host = "[2001:db8::1]:4433".parse().unwrap();
+    let bad_dns: Host = "spoof.invalid:4433".parse().unwrap();
+    let mut bad_msgs = Vec::new();
+    for (i, host) in [bad_ip.clone(), bad_dns.clone()].into_iter().enumerate() {
+        let mut secret = [0u8; 32];
+        secret[0] = (i + 1) as u8;
+        let key = NodeKey::from_secret(secret);
+        let origin = NodeId(key.node_id());
+        let no_cred = Announce {
+            seq: 1,
+            addr: Some(host.clone()),
+            services: Vec::new(),
+            gateway_cred: None,
+            metric: 1,
+        }
+        .encode()
+        .unwrap();
+        let forged = Credential::issue(&KeySigner(&key), key.public(), MAY_GATEWAY, 1);
+        let with_forged = Announce {
+            seq: 2,
+            addr: Some(host),
+            services: Vec::new(),
+            gateway_cred: Some(cred::encode_compact(&forged)),
+            metric: 1,
+        }
+        .encode()
+        .unwrap();
+        for (n, payload) in [(1, no_cred), (2, with_forged)] {
+            bad_msgs.push(message(
+                &key,
+                true,
+                Kind::Announce,
+                origin,
+                Dest::Neighbors,
+                msg_id(origin, n),
+                None,
+                payload,
+                0,
+                60,
+            ));
+        }
     }
-    .encode()
-    .unwrap();
 
-    // Give each wave a 35s announce lifetime: well above 1,024 sequential
-    // candidate dials under heavy parallel CI load, and strictly below the 60s
-    // unreachable-gateway backoff so no candidate can re-dial before sweeping.
-    // Wave 0 fills all MAX_ROUTES (1,024) non-neighbor slots and sweeps back to
-    // baseline (o: m + n = 2; n: o = 1); wave 1 churns MAX_ROUTES - 1 (1,023)
-    // fresh origins while leaving 1 route-table slot so real gateway g can
-    // announce and claim n's free gateway slot immediately without waiting for
-    // wave 1 to expire.
-    let mut want = 0;
-    for wave in 0..2u8 {
-        wait_until(
-            "o and n route tables at baseline",
-            Duration::from_secs(55),
-            || {
-                c.client("o").status().unwrap().routes.len() == 2
-                    && c.client("n").status().unwrap().routes.len() == 1
-            },
+    // 2. Standard enrolled node `m` (flags = 0) announcing a public address
+    //    with no cred or with its own flags=0 compact cred: refused as Unauthorized.
+    let m_std_cred = c.network("m").chain[0];
+    for (seq, gw_cred) in [(10, None), (11, Some(cred::encode_compact(&m_std_cred)))] {
+        let payload = Announce {
+            seq,
+            addr: Some(bad_dns.clone()),
+            services: Vec::new(),
+            gateway_cred: gw_cred,
+            metric: 0,
+        }
+        .encode()
+        .unwrap();
+        bad_msgs.push(message(
+            &m.key,
+            true,
+            Kind::Announce,
+            m.id,
+            Dest::Neighbors,
+            msg_id(m.id, seq),
+            None,
+            payload,
+            0,
+            60,
+        ));
+    }
+
+    let replies = m.send(&c, "o", &bad_msgs);
+    for (idx, r) in replies.iter().enumerate() {
+        assert!(
+            matches!(r, HopReply::Rejected { code, .. } if *code == Refusal::Unauthorized as u8),
+            "bad announce {idx} should be Unauthorized, got {r:?}"
         );
-        let count = if wave == 0 {
-            MAX_ROUTES
-        } else {
-            MAX_ROUTES - 1
-        };
-        let msgs: Vec<_> = (0..count)
-            .map(|i| {
-                let mut secret = [0u8; 32];
-                secret[0] = wave + 1;
-                secret[1..9].copy_from_slice(&(i as u64).to_le_bytes());
-                let key = NodeKey::from_secret(secret);
-                let origin = NodeId(key.node_id());
-                message(
-                    &key,
-                    true,
-                    Kind::Announce,
-                    origin,
-                    Dest::Neighbors,
-                    msg_id(origin, 1),
-                    None,
-                    payload.clone(),
-                    0,
-                    35,
-                )
-            })
-            .collect();
-        m.send(&c, "o", &msgs);
-        want += count;
-        wait_until("n deselects wave", Duration::from_secs(40), || {
-            deselected_count(&c, "n") >= want
-        });
     }
 
-    assert_eq!(deselected_count(&c, "n"), 2 * MAX_ROUTES - 1);
+    // Neither `o` nor `n` added routes, dialed any made-up origin, or stored state.
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        c.client("o").status().unwrap().routes.len(),
+        baseline_o_routes
+    );
+    assert_eq!(
+        c.client("n").status().unwrap().routes.len(),
+        baseline_n_routes
+    );
+    assert_eq!(deselected_count(&c, "n"), 0);
     assert_eq!(c.client("n").peers().unwrap().len(), baseline_peers.len());
     assert_eq!(status(&c, "n").readiness.peers.len(), baseline_readiness);
 
-    // A genuine gateway starting afterwards still claims the free slot cleanly.
-    gateway(&c, "g", &["gateway"]);
+    // 3. A genuine depth-1 MAY_GATEWAY gateway `g` (70-byte cred) connects cleanly.
+    gateway(&mut c, "g", &["realgw"]);
     c.start("g");
     let link_g = gateway_link(&c, "g");
     wait_until(
@@ -529,9 +583,83 @@ fn made_up_gateway_origins_leave_no_links_readiness_or_sqlite_rows() {
 }
 
 #[test]
+fn revoked_gateway_stops_being_accepted_and_dialed() {
+    // A depth-1 MAY_GATEWAY node `g` is discovered and dialed by `n`; once the
+    // origination node `o` revokes `g`, `n` drops its link and route to `g`,
+    // and further gateway announces from `g` are refused as Revoked.
+    let mut c = Cluster::new_with(
+        common::NODE_BIN,
+        &["o", "m", "g", "n"],
+        &[("o", "m"), ("o", "g"), ("o", "n")],
+        "cachedref",
+        "sweep 1\n",
+    );
+    gateway(&mut c, "g", &["realgw"]);
+    c.start("o");
+    c.start("g");
+    c.start("n");
+
+    let link_g = gateway_link(&c, "g");
+    wait_until("n connects to gateway g", Duration::from_secs(30), || {
+        links_up(&c, "n").contains(&link_g)
+    });
+
+    let g_id = id(&c, "g");
+    let g_key = NodeKey::load_or_create(&c.nodes[c.idx("g")].dir.join("node.key")).unwrap();
+    let g_cred = cred::encode_compact(&c.network("g").chain[0]);
+    let g_addr = Host::Ip(listen_of(&c, "g"));
+
+    // Origination node revokes `g`.
+    c.client("o").revoke_node(g_id).unwrap();
+    wait_until("n disconnects revoked g", Duration::from_secs(20), || {
+        !links_up(&c, "n").contains(&link_g)
+            && !c
+                .client("n")
+                .status()
+                .unwrap()
+                .routes
+                .iter()
+                .any(|(d, _)| *d == g_id)
+    });
+
+    // Injecting `g`'s signed gateway announce through `m` is now refused as Revoked.
+    let m = Fake::new(&c, "m");
+    m.connect(&c, "o");
+    let payload = Announce {
+        seq: 99,
+        addr: Some(g_addr),
+        services: vec!["realgw".into()],
+        gateway_cred: Some(g_cred),
+        metric: 1,
+    }
+    .encode()
+    .unwrap();
+    let ann = message(
+        &g_key,
+        true,
+        Kind::Announce,
+        g_id,
+        Dest::Neighbors,
+        msg_id(g_id, 99),
+        None,
+        payload,
+        0,
+        60,
+    );
+    let replies = m.send(&c, "o", &[ann]);
+    assert!(
+        matches!(replies[0], HopReply::Rejected { code, .. } if code == Refusal::Revoked as u8),
+        "revoked gateway announce must be Revoked, got {:?}",
+        replies[0]
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!links_up(&c, "n").contains(&link_g));
+}
+
+#[test]
 fn flapping_candidate_and_mid_flight_address_move_recover_cleanly() {
     // Regression test for candidate cancellation races:
-    // 1) A single made-up origin rapidly flaps `Announce` / `WITHDRAWN` 150 times
+    // 1) An authorized gateway `f` rapidly flaps `Announce` / `WITHDRAWN` 150 times
     //    with `.invalid` names without leaking tasks or links;
     // 2) Meanwhile real gateway `g` starts at a silent blackhole UDP socket
     //    (holding attempt 1 mid-handshake) and then re-announces its real port,
@@ -541,13 +669,14 @@ fn flapping_candidate_and_mid_flight_address_move_recover_cleanly() {
 
     let mut c = Cluster::new_with(
         common::NODE_BIN,
-        &["o", "m", "g", "n"],
+        &["o", "m", "f", "g", "n"],
         &[("o", "m"), ("o", "g"), ("o", "n")],
         "cachedref",
         "sweep 1\n",
     );
-    gateway(&c, "o", &["gateway"]);
-    gateway(&c, "g", &["realgw"]);
+    gateway(&mut c, "o", &["gateway"]);
+    c.set_cred_flags("f", MAY_GATEWAY);
+    gateway(&mut c, "g", &["realgw"]);
     // Give n 3 gateway slots: 1 for `o`, 1 held mid-handshake by `g` at blackhole,
     // and 1 hit by rapid `Announce`/`WITHDRAWN` flapping from `m` directly to `n`.
     c.configure("n", "gateways 3\n");
@@ -566,10 +695,12 @@ fn flapping_candidate_and_mid_flight_address_move_recover_cleanly() {
     // from m -> n (seq = 10) so n starts candidate attempt 1 (8s handshake timeout).
     let g_key = NodeKey::load_or_create(&c.nodes[c.idx("g")].dir.join("node.key")).unwrap();
     let g_id = id(&c, "g");
+    let g_cred = cred::encode_compact(&c.network("g").chain[0]);
     let g_blackhole = Announce {
         seq: 10,
         addr: Some(Host::Ip(blackhole_addr)),
         services: vec!["realgw".into()],
+        gateway_cred: Some(g_cred),
         metric: 5,
     }
     .encode()
@@ -596,10 +727,11 @@ fn flapping_candidate_and_mid_flight_address_move_recover_cleanly() {
         || c.client("n").resolve("realgw").unwrap() == Some(g_id),
     );
 
-    // Flap one made-up `.invalid` origin 150 times directly into `n` while g's
-    // attempt 1 is still mid-handshake on `blackhole`.
-    let flap_key = NodeKey::from_secret([0x5a; 32]);
-    let flap_origin = NodeId(flap_key.node_id());
+    // Flap authorized gateway `f` with `.invalid` 150 times directly into `n`
+    // while g's attempt 1 is still mid-handshake on `blackhole`.
+    let flap_key = NodeKey::load_or_create(&c.nodes[c.idx("f")].dir.join("node.key")).unwrap();
+    let flap_origin = id(&c, "f");
+    let flap_cred = cred::encode_compact(&c.network("f").chain[0]);
     let bad_name: Host = "flap.invalid:4433".parse().unwrap();
     let mut flaps = Vec::with_capacity(300);
     for k in 0..150u64 {
@@ -607,6 +739,7 @@ fn flapping_candidate_and_mid_flight_address_move_recover_cleanly() {
             seq: 2 * k + 1,
             addr: Some(bad_name.clone()),
             services: Vec::new(),
+            gateway_cred: Some(flap_cred),
             metric: 5,
         }
         .encode()
@@ -615,6 +748,7 @@ fn flapping_candidate_and_mid_flight_address_move_recover_cleanly() {
             seq: 2 * k + 2,
             addr: Some(bad_name.clone()),
             services: Vec::new(),
+            gateway_cred: Some(flap_cred),
             metric: WITHDRAWN,
         }
         .encode()
@@ -654,6 +788,7 @@ fn flapping_candidate_and_mid_flight_address_move_recover_cleanly() {
         seq: 11,
         addr: Some(Host::Ip(listen_of(&c, "g"))),
         services: vec!["realgw".into()],
+        gateway_cred: Some(g_cred),
         metric: 5,
     }
     .encode()

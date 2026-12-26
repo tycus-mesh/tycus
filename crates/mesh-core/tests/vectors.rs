@@ -24,7 +24,7 @@ use std::fmt::Write as _;
 use curve25519_dalek::Scalar;
 use ed25519_dalek::{Signer as _, SigningKey, Verifier as _, VerifyingKey};
 use mesh_core::config::SEQNO_LIFETIME_S;
-use mesh_core::cred::{self, Credential, MAY_ADD};
+use mesh_core::cred::{self, COMPACT_CRED_LEN, Credential, MAY_ADD, MAY_GATEWAY};
 use mesh_core::ids::{GroupTag, MsgId, NodeId, hash};
 use mesh_core::msg::{
     Announce, CAP_LEN, Capability, Crypto, Dest, Kind, LinkHello, MAX_ANNOUNCE_LEN, NetMessage,
@@ -204,6 +204,14 @@ impl Cast {
     fn carol_cred(&self) -> Credential {
         Credential::issue(&self.alice, self.carol.public(), MAY_ADD, 2)
     }
+    /// Carol's gateway + admin credential, from the origination node.
+    fn carol_gateway_cred(&self) -> Credential {
+        Credential::issue(&self.alice, self.carol.public(), MAY_ADD | MAY_GATEWAY, 3)
+    }
+    /// Bob's gateway-only credential, from the origination node.
+    fn bob_gateway_cred(&self) -> Credential {
+        Credential::issue(&self.alice, self.bob.public(), MAY_GATEWAY, 4)
+    }
     /// Dave's credential: a standard node, from carol.
     fn dave_cred(&self) -> Credential {
         Credential::issue(&self.carol, self.dave.public(), 0, 1)
@@ -280,9 +288,9 @@ fn base(kind: Kind, src: NodeId, dest: Dest, n: u8) -> NetMessage {
     }
 }
 
-/// Carol's announce at origin: sequence number 5, public address
-/// 192.0.2.1:4433, services `gateway` and `chat`, metric 0, lifetime 3*P*
-/// at the default *P*.
+/// Carol's gateway announce at origin: sequence number 5, public address
+/// 192.0.2.1:4433, services `gateway` and `chat`, 70-byte compact `MAY_GATEWAY`
+/// credential, metric 0, lifetime 3*P* at the default *P*.
 fn announce(c: &Cast) -> NetMessage {
     let mut m = base(Kind::Announce, c.carol.id(), Dest::Neighbors, 11);
     m.lifetime_s = ANNOUNCE_LIFETIME;
@@ -291,6 +299,7 @@ fn announce(c: &Cast) -> NetMessage {
         seq: 5,
         addr: Some(std::net::SocketAddr::from(([192, 0, 2, 1], 4433)).into()),
         services: vec!["gateway".into(), "chat".into()],
+        gateway_cred: Some(cred::encode_compact(&c.carol_gateway_cred())),
         metric: 0,
     }
     .encode()
@@ -401,16 +410,34 @@ fn messages(c: &Cast) -> Vec<(&'static str, NetMessage)> {
     sign(&mut m, &c.carol);
     v.push(("revoke-sync-empty", m));
 
-    // Carol is a gateway offering two services: her announce at origin.
+    // Alice (the origination node) is a gateway: 0-byte gateway_cred.
+    let mut m = base(Kind::Announce, c.alice.id(), Dest::Neighbors, 15);
+    m.lifetime_s = ANNOUNCE_LIFETIME;
+    m.priority = 1;
+    m.payload = Announce {
+        seq: 1,
+        addr: Some(std::net::SocketAddr::from(([192, 0, 2, 1], 4433)).into()),
+        services: vec!["gateway".into()],
+        gateway_cred: None,
+        metric: 0,
+    }
+    .encode()
+    .unwrap();
+    sign(&mut m, &c.alice);
+    v.push(("announce-origination", m));
+
+    // Carol is a non-origination gateway offering two services: her announce
+    // carries her 70-byte compact MAY_GATEWAY credential.
     let mut m = announce(c);
     v.push(("announce", m.clone()));
     // Two relays passed it on: hops, age and metric changed, the same
-    // signature (the metric is outside it).
+    // signature (the metric is outside it; gateway_cred is inside it).
     m.hops = 2;
     m.age_ms = 4_250;
     m.set_announce_metric(7).unwrap();
     v.push(("announce-relayed", m));
-    // Carol announces her public address as a DNS name (family 1).
+    // Carol announces her public address as a DNS name (family 1) with her
+    // 70-byte compact MAY_GATEWAY credential.
     let mut m = base(Kind::Announce, c.carol.id(), Dest::Neighbors, 13);
     m.lifetime_s = ANNOUNCE_LIFETIME;
     m.priority = 1;
@@ -418,6 +445,7 @@ fn messages(c: &Cast) -> Vec<(&'static str, NetMessage)> {
         seq: 5,
         addr: Some("gw.example.com:4433".parse().unwrap()),
         services: vec!["gateway".into()],
+        gateway_cred: Some(cred::encode_compact(&c.carol_gateway_cred())),
         metric: 0,
     }
     .encode()
@@ -595,6 +623,161 @@ fn bad_link_hellos(c: &Cast) -> Vec<(&'static str, &'static str, Vec<u8>)> {
     ]
 }
 
+/// Gateway announces that decode as `NetMessage`s, signed by their source,
+/// that a node in alice's network (holding no network revocation) refuses
+/// (spec/net.md, Announce): (name, what, bytes).
+fn bad_gateway_announces(c: &Cast) -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    let addr: mesh_core::Host = std::net::SocketAddr::from(([192, 0, 2, 1], 4433)).into();
+    let build = |who: &Key,
+                 a: Option<mesh_core::Host>,
+                 gateway_cred: Option<[u8; COMPACT_CRED_LEN]>,
+                 id_byte: u8| {
+        let mut m = base(Kind::Announce, who.id(), Dest::Neighbors, id_byte);
+        m.lifetime_s = ANNOUNCE_LIFETIME;
+        m.priority = 1;
+        m.payload = Announce {
+            seq: 5,
+            addr: a,
+            services: vec!["gateway".into()],
+            gateway_cred,
+            metric: 0,
+        }
+        .encode()
+        .unwrap();
+        sign(&mut m, who);
+        m
+    };
+    let resign_raw = |who: &Key, payload: Vec<u8>, id_byte: u8| {
+        let mut m = base(Kind::Announce, who.id(), Dest::Neighbors, id_byte);
+        m.lifetime_s = ANNOUNCE_LIFETIME;
+        m.priority = 1;
+        m.payload = payload;
+        sign(&mut m, who);
+        m.encode().unwrap()
+    };
+
+    let alice_self = Credential::issue(&c.alice, c.alice.public(), MAY_GATEWAY, 9);
+    let carol_gw = cred::encode_compact(&c.carol_gateway_cred());
+    let mut bad_sig = carol_gw;
+    bad_sig[COMPACT_CRED_LEN - 1] ^= 1;
+    let dave_by_carol = Credential::issue(&c.carol, c.dave.public(), MAY_GATEWAY, 5);
+
+    // Raw payload mutations that fail Announce::decode -> Malformed.
+    let good_carol_payload = announce(c).payload;
+    let cred_at = good_carol_payload.len() - 4 - COMPACT_CRED_LEN;
+    let mut bad_fmt = good_carol_payload.clone();
+    bad_fmt[cred_at] = 2;
+    let mut bad_flags = good_carol_payload.clone();
+    bad_flags[cred_at + 1] = 0x04;
+    let mut bad_len = good_carol_payload.clone();
+    bad_len.remove(cred_at + 10);
+
+    let mut no_addr_with_cred = Announce {
+        seq: 5,
+        addr: None,
+        services: vec!["gateway".into()],
+        gateway_cred: None,
+        metric: 0,
+    }
+    .encode()
+    .unwrap();
+    let metric = no_addr_with_cred.split_off(no_addr_with_cred.len() - 4);
+    no_addr_with_cred.extend_from_slice(&carol_gw);
+    no_addr_with_cred.extend_from_slice(&metric);
+
+    vec![
+        (
+            "alice-origination-with-cred",
+            "alice (origination node) gateway announce carrying a gateway credential: Malformed",
+            build(
+                &c.alice,
+                Some(addr.clone()),
+                Some(cred::encode_compact(&alice_self)),
+                0x21,
+            )
+            .encode()
+            .unwrap(),
+        ),
+        (
+            "carol-missing-cred",
+            "carol gateway announce without a gateway credential: Unauthorized",
+            build(&c.carol, Some(addr.clone()), None, 0x22)
+                .encode()
+                .unwrap(),
+        ),
+        (
+            "carol-without-may-gateway",
+            "carol gateway announce carrying MAY_ADD-only credential: Unauthorized",
+            build(
+                &c.carol,
+                Some(addr.clone()),
+                Some(cred::encode_compact(&c.carol_cred())),
+                0x23,
+            )
+            .encode()
+            .unwrap(),
+        ),
+        (
+            "bob-standard-cred",
+            "bob gateway announce carrying flags=0 standard credential: Unauthorized",
+            build(
+                &c.bob,
+                Some(addr.clone()),
+                Some(cred::encode_compact(&c.bob_cred())),
+                0x24,
+            )
+            .encode()
+            .unwrap(),
+        ),
+        (
+            "carol-bad-cred-signature",
+            "carol gateway announce with one bit flipped in gateway credential signature: Unauthorized",
+            build(&c.carol, Some(addr.clone()), Some(bad_sig), 0x25)
+                .encode()
+                .unwrap(),
+        ),
+        (
+            "bob-wrong-subject",
+            "bob gateway announce carrying carol's compact gateway credential: Unauthorized",
+            build(&c.bob, Some(addr.clone()), Some(carol_gw), 0x26)
+                .encode()
+                .unwrap(),
+        ),
+        (
+            "dave-admin-issued-gateway",
+            "dave gateway announce with MAY_GATEWAY credential signed by carol (not origination): Unauthorized",
+            build(
+                &c.dave,
+                Some(addr),
+                Some(cred::encode_compact(&dave_by_carol)),
+                0x27,
+            )
+            .encode()
+            .unwrap(),
+        ),
+        (
+            "carol-cred-without-addr",
+            "carol addressless announce carrying a 70-byte gateway credential: Malformed",
+            resign_raw(&c.carol, no_addr_with_cred, 0x28),
+        ),
+        (
+            "carol-bad-cred-format",
+            "carol gateway announce whose compact credential has format 0x02: Malformed",
+            resign_raw(&c.carol, bad_fmt, 0x29),
+        ),
+        (
+            "carol-bad-cred-flags",
+            "carol gateway announce whose compact credential has unknown flag 0x04: Malformed",
+            resign_raw(&c.carol, bad_flags, 0x2a),
+        ),
+        (
+            "carol-bad-cred-length",
+            "carol gateway announce with 69-byte truncated gateway credential: Malformed",
+            resign_raw(&c.carol, bad_len, 0x2b),
+        ),
+    ]
+}
+
 /// Valid credentials, in file order: (name, what, credential).
 fn credentials(c: &Cast) -> Vec<(&'static str, &'static str, Credential)> {
     vec![
@@ -607,6 +790,16 @@ fn credentials(c: &Cast) -> Vec<(&'static str, &'static str, Credential)> {
             "carol-admin",
             "carol's credential from the origination node alice: may add, serial 2",
             c.carol_cred(),
+        ),
+        (
+            "carol-gateway",
+            "carol's credential from the origination node alice: may add | may gateway, serial 3",
+            c.carol_gateway_cred(),
+        ),
+        (
+            "bob-gateway",
+            "bob's credential from the origination node alice: may gateway, serial 4",
+            c.bob_gateway_cred(),
         ),
         (
             "dave-standard",
@@ -625,6 +818,16 @@ fn chains(c: &Cast) -> Vec<(&'static str, &'static str, Vec<Credential>)> {
             vec![],
         ),
         ("bob-standard", "bob: bob-standard", vec![c.bob_cred()]),
+        (
+            "bob-gateway",
+            "bob: bob-gateway",
+            vec![c.bob_gateway_cred()],
+        ),
+        (
+            "carol-gateway",
+            "carol: carol-gateway",
+            vec![c.carol_gateway_cred()],
+        ),
         (
             "dave-through-carol",
             "dave: dave-standard, then carol-admin",
@@ -662,6 +865,14 @@ fn bad_chains(c: &Cast) -> Vec<(&'static str, &'static str, Vec<Credential>)> {
             "dave: a credential from carol with may add, then carol-admin",
             vec![
                 Credential::issue(&c.carol, c.dave.public(), MAY_ADD, 3),
+                c.carol_cred(),
+            ],
+        ),
+        (
+            "dave-with-gateway-flag",
+            "dave: a credential from carol with may gateway, then carol-admin",
+            vec![
+                Credential::issue(&c.carol, c.dave.public(), MAY_GATEWAY, 4),
                 c.carol_cred(),
             ],
         ),
@@ -1136,7 +1347,44 @@ fn generate() -> String {
     for (name, what, b) in bad_link_hellos(&c) {
         line(what, "bad-link-hello", name, &b);
     }
+    for (name, what, b) in bad_gateway_announces(&c) {
+        line(what, "bad-gateway-announce", name, &b);
+    }
     s
+}
+
+/// Check `bytes` as a gateway Announce in the network anchored at
+/// `origination` against revocation predicate `revoked` (spec/net.md,
+/// Receiving, steps 1, 2, 5, 6 and Announce): the refusal, if any.
+fn check_gateway_announce(
+    bytes: &[u8],
+    origination: &[u8; PUB_LEN],
+    revoked: &dyn Fn(NodeId) -> bool,
+) -> Result<(NetMessage, Announce), &'static str> {
+    let m = NetMessage::decode(bytes, &Real).map_err(|_| "Malformed")?;
+    if !m.verify_source(&Real) {
+        return Err("Malformed");
+    }
+    if revoked(m.src) {
+        return Err("Revoked");
+    }
+    if (m.kind, m.dest) != (Kind::Announce, Dest::Neighbors) {
+        return Err("Malformed");
+    }
+    let a = Announce::from_message(&m).map_err(|_| "Malformed")?;
+    if a.addr.is_some() {
+        let public = m.auth.as_ref().unwrap().public;
+        if public == *origination {
+            if a.gateway_cred.is_some() {
+                return Err("Malformed");
+            }
+        } else {
+            let compact = a.gateway_cred.as_ref().ok_or("Unauthorized")?;
+            cred::check_gateway_compact(&Real, compact, &public, origination, revoked)
+                .map_err(|_| "Unauthorized")?;
+        }
+    }
+    Ok((m, a))
 }
 
 /// Check `bytes` as a LinkHello arriving in a transfer from
@@ -1296,10 +1544,18 @@ fn every_vector_behaves_as_its_kind_says() {
                     assert!(r.valid_with(&Real, r.tag()), "{name}: revocation");
                 }
                 if m.kind == Kind::Announce {
-                    let a = Announce::from_message(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    let (_, a) = check_gateway_announce(&bytes, &origination, &none)
+                        .unwrap_or_else(|e| panic!("{name}: refused, {e}"));
                     assert_eq!(a.encode().unwrap(), m.payload, "{name}: payload");
                     assert!(bytes.len() <= MAX_ANNOUNCE_LEN, "{name}: size");
                     assert_eq!(m.dest, Dest::Neighbors, "{name}: destination");
+                    if a.addr.is_some() && m.auth.as_ref().unwrap().public != origination {
+                        assert_eq!(
+                            check_gateway_announce(&bytes, &origination, &|id| id == m.src).err(),
+                            Some("Revoked"),
+                            "{name}: revoked gateway must be refused"
+                        );
+                    }
                 }
                 if m.kind == Kind::SeqnoRequest {
                     SeqnoRequest::decode(&m.payload).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1337,6 +1593,15 @@ fn every_vector_behaves_as_its_kind_says() {
                     "{name}"
                 );
             }
+            "bad-gateway-announce" => {
+                // The comment ends with the refusal.
+                let want = comment.rsplit(": ").next().unwrap();
+                assert_eq!(
+                    check_gateway_announce(&bytes, &origination, &none).err(),
+                    Some(want),
+                    "{name}"
+                );
+            }
             k => panic!("unknown kind {k}"),
         }
     }
@@ -1348,9 +1613,16 @@ fn every_vector_behaves_as_its_kind_says() {
             n("bad-source"),
             n("bad-revocation")
         ),
-        (19, 18, 11, 4)
+        (20, 18, 11, 4)
     );
-    assert_eq!((n("link-hello"), n("bad-link-hello")), (3, 8));
+    assert_eq!(
+        (
+            n("link-hello"),
+            n("bad-link-hello"),
+            n("bad-gateway-announce")
+        ),
+        (3, 8, 11)
+    );
     assert_eq!(
         (
             n("credential"),
@@ -1360,6 +1632,6 @@ fn every_vector_behaves_as_its_kind_says() {
             n("netrev-digest"),
             n("bad-net-revocation")
         ),
-        (3, 3, 6, 2, 1, 6)
+        (5, 5, 7, 2, 1, 6)
     );
 }

@@ -58,8 +58,8 @@ use node::app::{DeliveryMeta, DeliveryTransport as NodeDeliveryTransport};
 use node::chat::envelope::Offer;
 use node::chat::{Chat, Delivery, GroupType, Line, StitchedLine};
 use node::config::{
-    Interface, InterfaceId, LoraDevice, LoraInterface, NodeConfig, RadioOverrides, derived_addr,
-    unhex16,
+    Interface, InterfaceId, LoraDevice, LoraInterface, NodeConfig, RadioOverrides,
+    random_free_addr, unhex16,
 };
 use node::daemon::{self, Embedded, Paths};
 use node::invite::{DUTY_UNIT, Token};
@@ -78,8 +78,14 @@ const HEARTBEAT: Duration = Duration::from_secs(10);
 /// handled now stays in the inbox; it is tried again, not spun on).
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
-/// How long a shared conversation offer stays valid.
-const OFFER_TTL_S: u32 = 600;
+/// Backoff bounds for automatic push registration re-sync retries.
+const PUSH_BACKOFF_MIN: Duration = Duration::from_secs(5);
+const PUSH_BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Hard cap for best-effort `Unregister` during Cold Lock (`stop()`), after
+/// vault keys and media secrets have already been zeroized.
+const PUSH_STOP_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long a shared conversation offer stays valid (24 hours).
+const OFFER_TTL_S: u32 = 86_400;
 /// How long `join` waits for the link to the issuer.
 const JOIN_WAIT: Duration = Duration::from_secs(30);
 /// The log file is started afresh beyond this size (one previous kept).
@@ -204,6 +210,13 @@ pub struct Conversation {
     pub has_mailbox: bool,
     /// Current mailboxes serving this conversation, in priority order (32-hex node IDs).
     pub mailboxes: Vec<String>,
+    /// Active listed mailboxes not yet confirmed by a `JoinAck` or `Stored` ack
+    /// (admin only on open conversations; empty otherwise; 32-hex node IDs).
+    pub unconfirmed_mailboxes: Vec<String>,
+    /// Mailboxes automatically removed after refusing `Join` as full until
+    /// dismissed or re-added (admin only on open conversations; empty otherwise;
+    /// 32-hex node IDs).
+    pub full_refused_mailboxes: Vec<String>,
     pub members: Vec<String>,
     pub member_info: Vec<MemberInfo>,
     pub closed: bool,
@@ -294,6 +307,17 @@ pub enum MessageMeta {
     },
 }
 
+/// An active emoji reaction attached to a [`Message`] (spec/mls.md §4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reaction {
+    /// Reactor's node id (hex).
+    pub from: String,
+    pub mine: bool,
+    pub emoji: String,
+    /// When this device stored it, in Unix seconds by its own clock.
+    pub at_s: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
     pub from: String,
@@ -320,6 +344,8 @@ pub struct Message {
     /// When `Some`, a quiet system divider rather than a user message (e.g.
     /// `"moved"` at a re-home boundary; `from` names the new admin).
     pub system_divider: Option<String>,
+    /// Active emoji reactions on this message, ordered chronologically by receipt.
+    pub reactions: Vec<Reaction>,
 }
 
 /// What kind of failure an error is, for the UI to say plainly; its text
@@ -557,6 +583,11 @@ struct App {
     cmds: Mutex<Option<Sender<Cmd>>>,
     /// Join handle for the chat thread, joined by [`stop`].
     chat_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Channel to the dedicated push-sync worker thread (keeps blocking
+    /// `msg-push/1` RPCs off the chat `run_loop`).
+    push_cmds: Mutex<Option<Sender<PushCmd>>>,
+    /// Join handle for the push-sync worker thread, joined by [`stop`].
+    push_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     shared: Arc<Shared>,
     node: Embedded,
     /// The stream attached to each radio interface, by name
@@ -599,11 +630,344 @@ impl Drop for Attached {
     }
 }
 
+/// Messages sent to the dedicated `push-sync` worker thread so blocking
+/// `msg-push/1` network RPCs never stall the chat `run_loop` or Cold Lock.
+enum PushCmd {
+    Set {
+        url: String,
+        token: String,
+        tags: Vec<GroupTag>,
+        reply: mpsc::SyncSender<Result<()>>,
+    },
+    TagsChanged(Vec<GroupTag>),
+    StatusChanged {
+        tags: Vec<GroupTag>,
+    },
+    Clear {
+        reply: mpsc::SyncSender<()>,
+    },
+    Stop,
+}
+
+/// Minimal IPC surface used by the push-sync worker (implemented by `Client`
+/// in production and a mock in unit tests).
+trait PushTransport {
+    fn issuer_is_up(&mut self) -> Result<bool>;
+    fn push_register(&mut self, url: String, token: String, tags: Vec<GroupTag>) -> Result<()>;
+    fn push_unregister(&mut self) -> Result<()>;
+}
+
+impl PushTransport for Client {
+    fn issuer_is_up(&mut self) -> Result<bool> {
+        issuer_is_up(self)
+    }
+
+    fn push_register(&mut self, url: String, token: String, tags: Vec<GroupTag>) -> Result<()> {
+        Client::push_register(self, None, url, token, tags)
+    }
+
+    fn push_unregister(&mut self) -> Result<()> {
+        Client::push_unregister(self, None)
+    }
+}
+
+/// Pure state machine owned exclusively by the `push-sync` worker thread.
+#[derive(Default)]
+struct PushWorkerState {
+    /// Active in-memory registration `(push_url, auth_token)` (not persisted in Rust).
+    desired: Option<(String, String)>,
+    /// Latest known sorted open conversation tags.
+    tags: Vec<GroupTag>,
+    /// Last `(push_url, auth_token, sorted_tags)` successfully registered with the issuer.
+    last_synced: Option<(String, String, Vec<GroupTag>)>,
+    /// Last `(push_url, auth_token, sorted_tags)` attempted over `msg-push/1`.
+    last_attempted: Option<(String, String, Vec<GroupTag>)>,
+    /// Last observed `issuer_is_up` state (used to detect `false -> true` transitions).
+    last_issuer_up: bool,
+    /// Earliest instant to retry after a failed registration attempt (`None` when
+    /// synced, idle, or offline so the worker blocks with 0 Hz polling).
+    next_retry_at: Option<Instant>,
+    /// Current exponential retry backoff.
+    backoff: Duration,
+}
+
+impl PushWorkerState {
+    fn clear(&mut self) {
+        use zeroize::Zeroize as _;
+        if let Some((_, mut tok)) = self.desired.take() {
+            tok.zeroize();
+        }
+        if let Some((_, mut tok, _)) = self.last_synced.take() {
+            tok.zeroize();
+        }
+        if let Some((_, mut tok, _)) = self.last_attempted.take() {
+            tok.zeroize();
+        }
+        self.tags.clear();
+        self.next_retry_at = None;
+        self.backoff = Duration::ZERO;
+    }
+
+    fn current_tuple(&self) -> Option<(String, String, Vec<GroupTag>)> {
+        let (url, token) = self.desired.as_ref()?;
+        Some((url.clone(), token.clone(), self.tags.clone()))
+    }
+
+    fn is_synced(&self) -> bool {
+        let Some((url, token)) = self.desired.as_ref() else {
+            return true;
+        };
+        self.last_synced
+            .as_ref()
+            .is_some_and(|(u, t, ts)| u == url && t == token && ts == &self.tags)
+    }
+
+    /// Whether a registration is actively desired AND acknowledged by the
+    /// issuer with the current open conversation tags.
+    fn is_registered_and_synced(&self) -> bool {
+        self.desired.is_some() && self.is_synced()
+    }
+
+    fn is_same_as_last_attempted(&self) -> bool {
+        let Some((url, token)) = self.desired.as_ref() else {
+            return false;
+        };
+        self.last_attempted
+            .as_ref()
+            .is_some_and(|(u, t, ts)| u == url && t == token && ts == &self.tags)
+    }
+
+    fn on_set(
+        &mut self,
+        transport: &mut impl PushTransport,
+        url: String,
+        token: String,
+        tags: Vec<GroupTag>,
+        now: Instant,
+    ) -> Result<()> {
+        use zeroize::Zeroize as _;
+        if let Some((_, mut old_tok)) = self.desired.replace((url, token)) {
+            old_tok.zeroize();
+        }
+        self.tags = tags;
+        self.next_retry_at = None;
+        self.backoff = Duration::ZERO;
+        self.try_sync(transport, now, true)
+    }
+
+    fn on_tags_changed(
+        &mut self,
+        transport: &mut impl PushTransport,
+        tags: Vec<GroupTag>,
+        now: Instant,
+    ) {
+        self.tags = tags;
+        if self.desired.is_none() || self.is_synced() {
+            return;
+        }
+        // Do not bypass an active backoff timer unless `(url, token, tags)`
+        // genuinely differs from the last attempted registration.
+        if self.next_retry_at.is_some_and(|t| now < t) && self.is_same_as_last_attempted() {
+            return;
+        }
+        let _ = self.try_sync(transport, now, false);
+    }
+
+    fn on_status_changed(
+        &mut self,
+        transport: &mut impl PushTransport,
+        tags: Vec<GroupTag>,
+        now: Instant,
+    ) {
+        self.tags = tags;
+        if self.desired.is_none() || self.is_synced() {
+            return;
+        }
+        let up = transport.issuer_is_up().unwrap_or(false);
+        let came_up = up && !self.last_issuer_up;
+        self.last_issuer_up = up;
+        if !up {
+            // Offline: cancel retry timer and sleep silently until status_seq advances again.
+            self.next_retry_at = None;
+            return;
+        }
+        if came_up {
+            self.next_retry_at = None;
+            let _ = self.try_sync_known_up(transport, now, false);
+            return;
+        }
+        // Issuer was already up: only sync if not backed off, or if tags changed.
+        if self.next_retry_at.is_some_and(|t| now < t) && self.is_same_as_last_attempted() {
+            return;
+        }
+        let _ = self.try_sync_known_up(transport, now, false);
+    }
+
+    fn on_retry_due(&mut self, transport: &mut impl PushTransport, now: Instant) {
+        self.next_retry_at = None;
+        if self.desired.is_none() || self.is_synced() {
+            return;
+        }
+        let _ = self.try_sync(transport, now, false);
+    }
+
+    fn on_clear(&mut self, transport: &mut impl PushTransport) {
+        self.clear();
+        if transport.issuer_is_up().unwrap_or(false) {
+            let _ = transport.push_unregister();
+        }
+    }
+
+    fn try_sync(
+        &mut self,
+        transport: &mut impl PushTransport,
+        now: Instant,
+        propagate_err: bool,
+    ) -> Result<()> {
+        if self.is_synced() {
+            return Ok(());
+        }
+        let up = match transport.issuer_is_up() {
+            Ok(up) => up,
+            Err(e) => {
+                self.last_issuer_up = false;
+                self.next_retry_at = None;
+                return if propagate_err { Err(e) } else { Ok(()) };
+            }
+        };
+        self.last_issuer_up = up;
+        if !up {
+            // Stay silent (0 Hz) until status_seq signals the issuer link came up.
+            self.next_retry_at = None;
+            return Ok(());
+        }
+        self.try_sync_known_up(transport, now, propagate_err)
+    }
+
+    fn try_sync_known_up(
+        &mut self,
+        transport: &mut impl PushTransport,
+        now: Instant,
+        propagate_err: bool,
+    ) -> Result<()> {
+        let Some((url, token, tags)) = self.current_tuple() else {
+            return Ok(());
+        };
+        self.last_attempted = Some((url.clone(), token.clone(), tags.clone()));
+        match transport.push_register(url.clone(), token.clone(), tags.clone()) {
+            Ok(()) => {
+                self.last_synced = Some((url, token, tags));
+                self.next_retry_at = None;
+                self.backoff = Duration::ZERO;
+                Ok(())
+            }
+            Err(e) => {
+                self.backoff = (self.backoff * 2).clamp(PUSH_BACKOFF_MIN, PUSH_BACKOFF_MAX);
+                self.next_retry_at = Some(now + self.backoff);
+                if propagate_err { Err(e) } else { Ok(()) }
+            }
+        }
+    }
+}
+
+impl Drop for PushWorkerState {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn ensure_client(node: &Embedded, app_name: &str, client: &mut Client) {
+    if client.is_closed()
+        && let Ok(fresh) = node.connect(app_name)
+    {
+        *client = fresh;
+        eprintln!("app-core: reconnected {app_name} IPC client");
+    }
+}
+
+fn run_push_loop(node: Embedded, mut client: Client, rx: Receiver<PushCmd>, shared: Arc<Shared>) {
+    let mut state = PushWorkerState::default();
+    loop {
+        if shared.push_stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let cmd = match state.next_retry_at {
+            None => match rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => return,
+            },
+            Some(deadline) => {
+                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(cmd) => Some(cmd),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        };
+        if shared.push_stopping.load(Ordering::Acquire) {
+            return;
+        }
+        if matches!(cmd, Some(PushCmd::Stop)) {
+            shared.push_synced.store(false, Ordering::Release);
+            return;
+        }
+        ensure_client(&node, "push", &mut client);
+        let now = Instant::now();
+        match cmd {
+            Some(PushCmd::Set {
+                url,
+                token,
+                tags,
+                reply,
+            }) => {
+                let res = state.on_set(&mut client, url, token, tags, now);
+                shared
+                    .push_synced
+                    .store(state.is_registered_and_synced(), Ordering::Release);
+                let _ = reply.send(res);
+            }
+            Some(PushCmd::TagsChanged(tags)) => {
+                state.on_tags_changed(&mut client, tags, now);
+                shared
+                    .push_synced
+                    .store(state.is_registered_and_synced(), Ordering::Release);
+            }
+            Some(PushCmd::StatusChanged { tags }) => {
+                state.on_status_changed(&mut client, tags, now);
+                shared
+                    .push_synced
+                    .store(state.is_registered_and_synced(), Ordering::Release);
+            }
+            Some(PushCmd::Clear { reply }) => {
+                state.on_clear(&mut client);
+                shared.push_synced.store(false, Ordering::Release);
+                let _ = reply.send(());
+            }
+            Some(PushCmd::Stop) => unreachable!("handled above"),
+            None => {
+                state.on_retry_due(&mut client, now);
+                shared
+                    .push_synced
+                    .store(state.is_registered_and_synced(), Ordering::Release);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     sync_error: Mutex<Option<String>>,
     /// The one change listener ([`on_change`]).
     listener: Mutex<Option<Listener>>,
+    /// Whether an in-memory push registration is active (serialized with
+    /// `App::push_cmds` on writes; checked lock-free by `run_loop`).
+    push_active: AtomicBool,
+    /// Whether the active push registration and current open conversation tags
+    /// have been acknowledged by the issuer over `msg-push/1`.
+    push_synced: AtomicBool,
+    /// Set by `stop()` inside `App::push_cmds` so `run_push_loop` exits
+    /// immediately without dispatching queued `Register` commands.
+    push_stopping: AtomicBool,
 }
 
 impl Shared {
@@ -798,16 +1162,52 @@ fn start_locked(data: PathBuf, name: &str, active_vault: Option<vault::ActiveVau
             return Err(e);
         }
     };
-    let (tx, rx) = mpsc::channel();
+    let push_client = match node.connect("push") {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(s) = &media_server {
+                s.shutdown();
+            }
+            drop(client);
+            drop(chat);
+            let _ = node.shutdown();
+            return Err(e);
+        }
+    };
     let shared = Arc::new(Shared::default());
-    let s = shared.clone();
-    let status_seq = node.status_seq();
-    let chat_thread = match std::thread::Builder::new()
-        .name("chat".into())
-        .spawn(move || run_loop(chat, client, rx, s, status_seq))
+    let (push_tx, push_rx) = mpsc::channel();
+    let push_shared = shared.clone();
+    let push_node = node.clone();
+    let push_thread = match std::thread::Builder::new()
+        .name("push-sync".into())
+        .spawn(move || run_push_loop(push_node, push_client, push_rx, push_shared))
     {
         Ok(h) => h,
         Err(e) => {
+            if let Some(s) = &media_server {
+                s.shutdown();
+            }
+            drop(client);
+            drop(chat);
+            let _ = node.shutdown();
+            return Err(e.into());
+        }
+    };
+    let (tx, rx) = mpsc::channel();
+    let s = shared.clone();
+    let status_seq = node.status_seq();
+    let push_tx_chat = push_tx.clone();
+    let chat_node = node.clone();
+    let chat_thread = match std::thread::Builder::new()
+        .name("chat".into())
+        .spawn(move || run_loop(chat_node, chat, client, rx, s, status_seq, push_tx_chat))
+    {
+        Ok(h) => h,
+        Err(e) => {
+            shared.push_stopping.store(true, Ordering::Release);
+            let _ = push_tx.send(PushCmd::Stop);
+            drop(push_tx);
+            let _ = push_thread.join();
             if let Some(s) = &media_server {
                 s.shutdown();
             }
@@ -823,6 +1223,8 @@ fn start_locked(data: PathBuf, name: &str, active_vault: Option<vault::ActiveVau
         display_name: Mutex::new(display),
         cmds: Mutex::new(Some(tx)),
         chat_thread: Mutex::new(Some(chat_thread)),
+        push_cmds: Mutex::new(Some(push_tx)),
+        push_thread: Mutex::new(Some(push_thread)),
         shared,
         node,
         attached: Mutex::new(BTreeMap::new()),
@@ -854,19 +1256,41 @@ pub fn stop() -> Result<()> {
     if let Some(srv) = &app.media_server {
         srv.shutdown();
     }
-    // Drop the command sender so `run_loop` wakes immediately and exits,
-    // releasing `chat.db`, `chat.lock`, and its daemon client connection.
+    // Drop the chat command sender and serialize `push_active` / `push_stopping`
+    // with `push_cmds` so no queued `Register` can run after Cold Lock begins
+    // and `had_push` never misses an accepted `Set`.
     *app.cmds.lock().expect("cmds") = None;
+    let had_push = {
+        let mut g = app.push_cmds.lock().expect("push cmds");
+        app.shared.push_stopping.store(true, Ordering::Release);
+        app.shared.push_synced.store(false, Ordering::Release);
+        let had = app.shared.push_active.swap(false, Ordering::AcqRel);
+        if let Some(tx) = g.take() {
+            let _ = tx.send(PushCmd::Stop);
+        }
+        had
+    };
     if let Some(h) = app.chat_thread.lock().expect("chat thread").take() {
         let _ = h.join();
     }
-    let shutdown_res = app.node.shutdown();
-    // Wait for any in-flight media decrypt/export calls and zeroize K_media
-    // BEFORE sweeping ephemeral temp files so no late write can recreate one.
+    // Cold Lock: zeroize K_media, sweep ephemeral decrypted temp files, and
+    // zeroize `MasterKey` + `VaultKeys` BEFORE any network unregister I/O so
+    // vault secrets are never held in RAM while waiting on the network.
     app.cache.lock_and_zeroize();
     media::sweep_ephemeral_files(&app.data);
-    // Explicitly drop and zeroize `MasterKey` + `VaultKeys` on Cold Lock.
     *app.vault.lock().expect("vault") = None;
+    // Best-effort `Unregister` with a hard 1.5 s cap while the node is still
+    // running (and vault secrets are already zeroized).
+    if had_push && let Ok(mut client) = app.node.connect("push-stop") {
+        let _ = client.set_read_timeout(Some(PUSH_STOP_TIMEOUT));
+        if issuer_is_up(&mut client).unwrap_or(false) {
+            let _ = client.push_unregister(None);
+        }
+    }
+    let shutdown_res = app.node.shutdown();
+    if let Some(h) = app.push_thread.lock().expect("push thread").take() {
+        let _ = h.join();
+    }
     shutdown_res?;
     Ok(())
 }
@@ -1582,6 +2006,104 @@ pub fn network_changed() -> Result<()> {
     Ok(())
 }
 
+/// Pause or resume QUIC links and dialers (mobile background lifecycle)
+/// without affecting LoRa radios. Suspending sends immediate QUIC
+/// `CONNECTION_CLOSE` frames so the home server observes the device as
+/// offline right away instead of waiting for `IDLE_TIMEOUT`.
+pub fn set_quic_suspended(suspended: bool) -> Result<()> {
+    let app = app()?;
+    if !suspended && let Some(srv) = &app.media_server {
+        srv.reopen_listener();
+    }
+    app.node.set_quic_suspended(suspended)?;
+    app.shared.notify();
+    Ok(())
+}
+
+/// Whether the active push registration and current open conversation tags
+/// have been acknowledged by this device's issuer over `msg-push/1`.
+pub fn push_synced() -> bool {
+    let Ok(app) = app() else {
+        return false;
+    };
+    app.shared.push_synced.load(Ordering::Acquire)
+}
+
+/// Register (or update) this device's wake-up push endpoint in memory and
+/// sync it with the issuer along with all currently open conversation tags.
+///
+/// The registration is kept in memory only (cleared on [`stop`] / Cold Lock)
+/// and is automatically re-synced off the chat thread whenever open
+/// conversations change or the link to the issuer comes up.
+pub fn set_push_registration(push_url: String, auth_token: String) -> Result<()> {
+    node::push::validate_url(&push_url)?;
+    node::push::validate_auth_token(&auth_token)?;
+    let app = app()?;
+    let tags = run_on_chat(&app, |chat, _| open_conv_tags(chat), |_| false)?;
+    let (rtx, rrx) = mpsc::sync_channel(1);
+    let send_res = {
+        let g = app.push_cmds.lock().expect("push cmds");
+        match g.as_ref() {
+            Some(tx) => {
+                app.shared.push_active.store(true, Ordering::Release);
+                tx.send(PushCmd::Set {
+                    url: push_url,
+                    token: auth_token,
+                    tags,
+                    reply: rtx,
+                })
+                .map_err(|_| anyhow!("the push-sync thread stopped"))
+            }
+            None => Err(kinded(ErrorKind::NotStarted, "the node isn't started")),
+        }
+    };
+    send_res?;
+    rrx.recv()
+        .map_err(|_| anyhow!("the push-sync thread stopped"))?
+}
+
+/// Clear the active in-memory push registration and best-effort send
+/// `Unregister` to this device's issuer over `msg-push/1`.
+pub fn clear_push_registration() -> Result<()> {
+    let app = app()?;
+    let (rtx, rrx) = mpsc::sync_channel(1);
+    let send_res = {
+        let g = app.push_cmds.lock().expect("push cmds");
+        match g.as_ref() {
+            Some(tx) => {
+                app.shared.push_active.store(false, Ordering::Release);
+                app.shared.push_synced.store(false, Ordering::Release);
+                tx.send(PushCmd::Clear { reply: rtx })
+                    .map_err(|_| anyhow!("the push-sync thread stopped"))
+            }
+            None => Err(kinded(ErrorKind::NotStarted, "the node isn't started")),
+        }
+    };
+    send_res?;
+    let _ = rrx.recv();
+    Ok(())
+}
+
+fn open_conv_tags(chat: &Chat<NodeKey>) -> Result<Vec<GroupTag>> {
+    let mut tags: Vec<GroupTag> = chat
+        .status()?
+        .into_iter()
+        .filter(|c| !c.closed && c.superseded_by.is_none())
+        .map(|c| c.tag)
+        .collect();
+    tags.sort();
+    tags.dedup();
+    tags.truncate(node::push::MAX_TAGS);
+    Ok(tags)
+}
+
+fn issuer_is_up(client: &mut Client) -> Result<bool> {
+    let Some(issuer) = client.status()?.issuer else {
+        return Ok(false);
+    };
+    Ok(client.peers()?.iter().any(|p| p.node_id == issuer && p.up))
+}
+
 /// The last `lines` lines of the node's log file, if it writes one (on a
 /// phone; elsewhere the log is the process's stderr).
 pub fn log_tail(lines: usize) -> Result<Vec<String>> {
@@ -1652,16 +2174,20 @@ fn run_on_chat<T: Send + 'static>(
 /// a failed pass (a delivery that can't be handled now, or the node gone)
 /// passes back off, and calls still run.
 fn run_loop(
+    node: Embedded,
     mut chat: Chat<NodeKey>,
     mut client: Client,
     rx: Receiver<Cmd>,
     shared: Arc<Shared>,
     status_seq: Arc<AtomicUsize>,
+    push_tx: Sender<PushCmd>,
 ) {
     let mut backoff = Duration::ZERO;
     let mut retry_at = Instant::now();
     let mut beat = Instant::now();
     let mut last_status_seq = 0usize;
+    let mut last_push_status_seq = 0usize;
+    let mut last_open_tags: Option<Vec<GroupTag>> = None;
     loop {
         let mut changed = false;
         let wait = if backoff.is_zero() {
@@ -1670,19 +2196,26 @@ fn run_loop(
             retry_at.saturating_duration_since(Instant::now()).min(TICK)
         };
         match rx.recv_timeout(wait) {
-            Ok(cmd) => changed |= cmd(&mut chat, &mut client),
+            Ok(cmd) => {
+                ensure_client(&node, CHAT, &mut client);
+                changed |= cmd(&mut chat, &mut client);
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         loop {
             match rx.try_recv() {
-                Ok(cmd) => changed |= cmd(&mut chat, &mut client),
+                Ok(cmd) => {
+                    ensure_client(&node, CHAT, &mut client);
+                    changed |= cmd(&mut chat, &mut client);
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return,
             }
         }
         let now = Instant::now();
         if now >= retry_at {
+            ensure_client(&node, CHAT, &mut client);
             match chat.sync(&mut client) {
                 Ok(st) => {
                     backoff = Duration::ZERO;
@@ -1697,8 +2230,28 @@ fn run_loop(
             }
         }
         let seq = status_seq.load(Ordering::Acquire);
+        let status_changed = seq != last_push_status_seq;
+        if status_changed {
+            last_push_status_seq = seq;
+        }
         if seq != last_status_seq {
             changed = true;
+        }
+        if shared.push_active.load(Ordering::Acquire) {
+            if status_changed {
+                if let Ok(tags) = open_conv_tags(&chat) {
+                    last_open_tags = Some(tags.clone());
+                    let _ = push_tx.send(PushCmd::StatusChanged { tags });
+                }
+            } else if changed
+                && let Ok(tags) = open_conv_tags(&chat)
+                && last_open_tags.as_ref() != Some(&tags)
+            {
+                last_open_tags = Some(tags.clone());
+                let _ = push_tx.send(PushCmd::TagsChanged(tags));
+            }
+        } else {
+            last_open_tags = None;
         }
         if beat.elapsed() >= HEARTBEAT {
             beat = Instant::now();
@@ -1917,6 +2470,16 @@ pub fn conversations() -> Result<Vec<Conversation>> {
                     is_admin: c.admin == me,
                     has_mailbox: !c.mailboxes.is_empty(),
                     mailboxes: c.mailboxes.into_iter().map(hex_id).collect(),
+                    unconfirmed_mailboxes: c
+                        .unconfirmed_mailboxes
+                        .into_iter()
+                        .map(hex_id)
+                        .collect(),
+                    full_refused_mailboxes: c
+                        .full_refused_mailboxes
+                        .into_iter()
+                        .map(hex_id)
+                        .collect(),
                     members: c.roster.into_iter().map(hex_id).collect(),
                     member_info,
                     closed: c.closed,
@@ -2017,6 +2580,12 @@ pub fn refresh_group_mailboxes(conv: &str) -> Result<()> {
     call(move |chat, client| chat.refresh_group_mailboxes(tag, client))
 }
 
+/// Clear any full-mailbox refusal notices for `conv` (admin only).
+pub fn dismiss_mailbox_full_notices(conv: &str) -> Result<()> {
+    let tag = tag(conv)?;
+    call(move |chat, _| chat.dismiss_mailbox_full_notices(tag))
+}
+
 /// An offer to join conversation `conv`, to share as text or a QR code.
 pub fn offer(conv: &str) -> Result<String> {
     let tag = tag(conv)?;
@@ -2024,7 +2593,7 @@ pub fn offer(conv: &str) -> Result<String> {
 }
 
 /// Request a single-use standard-node (`flags = 0`) network invitation
-/// (`msg1:…`, spec/enroll.md §7), valid for `ttl_s` seconds (`60..=86_400`).
+/// (`msg1:…`, spec/enroll.md §7), valid for `ttl_s` seconds (`60..=604_800`).
 /// When `conv` is given, embeds a freshly minted `chat2:` conversation offer
 /// with the same `ttl_s` so the invitee enrolls onto the network and asks to
 /// join that conversation in one scan.
@@ -2099,6 +2668,7 @@ pub fn history(conv: &str) -> Result<Vec<Message>> {
                     meta: None,
                     origin_tag: new_hex,
                     system_divider: Some("moved".to_owned()),
+                    reactions: Vec::new(),
                 }
             }
         })
@@ -2152,6 +2722,16 @@ fn message_with_cache(
             mailbox: hex_id(mailbox),
         },
     });
+    let reactions = l
+        .reactions
+        .into_iter()
+        .map(|r| Reaction {
+            from: hex_id(r.from),
+            mine: r.from == me,
+            emoji: r.emoji,
+            at_s: r.at.into(),
+        })
+        .collect();
     Message {
         from: hex_id(l.src),
         mine: l.src == me,
@@ -2164,6 +2744,7 @@ fn message_with_cache(
         meta,
         origin_tag: HEXLOWER.encode(&origin_tag.0),
         system_divider: None,
+        reactions,
     }
 }
 
@@ -2259,6 +2840,7 @@ fn cache_ciphertext(
             &mut plain,
             &desc.key,
             tag,
+            desc.format,
             &desc.blob_id,
             desc.plaintext_size,
             desc.ciphertext_size,
@@ -2277,6 +2859,7 @@ fn cache_ciphertext(
                     writer,
                     &desc.key,
                     tag,
+                    desc.format,
                     &desc.blob_id,
                     desc.plaintext_size,
                     desc.ciphertext_size,
@@ -2291,6 +2874,7 @@ fn cache_ciphertext(
         std::io::BufWriter::new(std::fs::File::create(&stage)?),
         &desc.key,
         tag,
+        desc.format,
         &desc.blob_id,
         desc.plaintext_size,
         desc.ciphertext_size,
@@ -2367,6 +2951,7 @@ fn upload_and_send_attachment(
     };
     let blob_id = meta.blob_id;
     let desc = node::chat::AttachmentDescriptor {
+        format: meta.format,
         media_kind: prepared.media_kind,
         mime: prepared.mime.to_owned(),
         blob_id,
@@ -2884,6 +3469,22 @@ pub fn retry(conv: &str, msg: &str) -> Result<()> {
     call(move |chat, client| chat.retry(tag, id, client))
 }
 
+/// Set, replace, or remove (`emoji == ""`) this device's emoji reaction on
+/// message `(from, msg)` in conversation `conv` (spec/mls.md §4). A change is
+/// announced only when the stored reaction actually changed.
+pub fn react(conv: &str, from: &str, msg: &str, emoji: &str) -> Result<()> {
+    let tag = tag(conv)?;
+    let src = NodeId(unhex16(from).context("sender id")?);
+    let id = msg_id(msg)?;
+    let emoji = emoji.to_owned();
+    run_on_chat(
+        app()?.as_ref(),
+        move |chat, client| chat.react(tag, src, id, &emoji, client),
+        |r| matches!(r, Ok(true)),
+    )
+    .map(|_| ())
+}
+
 /// Remove a message from this device's local history. A change is announced
 /// only when a row was removed.
 pub fn delete_message(conv: &str, from: &str, msg: &str) -> Result<()> {
@@ -3102,33 +3703,33 @@ pub fn radio_media() -> Result<Vec<Medium>> {
 pub fn interfaces() -> Result<Vec<InterfaceConfig>> {
     let app = app()?;
     let cfg = NodeConfig::load(&app.data.join("node.conf"))?;
-    let (media, node) = (held_media()?, unhex16(&app.me.id)?);
+    let (media, addrs) = held_media_and_addrs()?;
     cfg.interfaces
         .iter()
-        .map(|i| interface_config(i, &media, &node))
+        .map(|i| interface_config(i, &media, addrs.get(i.id().as_str()).copied()))
         .collect()
 }
 
-/// The address [`interface_add`] would choose on `medium` when given none:
-/// the one derived from the node id if no interface is on `medium` yet,
-/// else a free one at random (spec/link.md, Conventions). For the add form
-/// to show before adding.
+/// A free uniformly random 2-byte address on `medium` avoiding local
+/// interfaces already on `medium` (spec/link.md, Conventions). For the add
+/// form to suggest before adding.
 pub fn suggest_addr(medium: &str) -> Result<u16> {
     let app = app()?;
     let _g = app.conf.lock().expect("conf");
+    let (_, addrs) = held_media_and_addrs()?;
     let cfg = NodeConfig::load(&app.data.join("node.conf"))?;
-    Ok(free_addr(&cfg, medium, &unhex16(&app.me.id)?))
+    free_addr(&cfg, medium, &addrs)
 }
 
 /// Add a radio interface named `name`: an RNode the application reaches
 /// over `transport` as `device`, on `medium` (one the node holds), at
-/// transmit power `txp`, at address `addr`, or else at the address derived
-/// from the node id for the first interface on its medium, and a free one
-/// chosen at random for each later one (spec/link.md, Conventions). It is
-/// written to the node's configuration and applies at once (spec/app.md
-/// §8, Adding and removing): the node waits for a stream attached to it
-/// ([`radio_attach`]). While another radio on its medium is on, it is
-/// saved off (at most one is on per medium), and the result says so.
+/// transmit power `txp`, with optional static address override `addr` (or
+/// `None` to draw a uniformly random ephemeral address on each fresh start;
+/// spec/link.md, Conventions). It is written to the node's configuration and
+/// applies at once (spec/app.md §8, Adding and removing): the node waits for
+/// a stream attached to it ([`radio_attach`]). While another radio on its
+/// medium is on, it is saved off (at most one is on per medium), and the
+/// result says so.
 pub fn interface_add(
     name: &str,
     transport: Transport,
@@ -3139,20 +3740,19 @@ pub fn interface_add(
 ) -> Result<InterfaceConfig> {
     let app = app()?;
     let _g = app.conf.lock().expect("conf");
-    let media = held_media()?;
+    let (media, addrs) = held_media_and_addrs()?;
     if media.is_empty() {
         return Err(kinded(
             ErrorKind::NotJoined,
             "join a network that has a radio medium first",
         ));
     }
-    let node = unhex16(&app.me.id)?;
     let mut cfg = NodeConfig::load(&app.data.join("node.conf"))?;
     let l = LoraInterface {
         id: InterfaceId::new(name)?,
         device: LoraDevice::App(format!("{}:{device}", transport.prefix())),
         txp,
-        addr: Some(addr.unwrap_or_else(|| free_addr(&cfg, medium, &node))),
+        addr,
         medium: medium.to_owned(),
         overrides: RadioOverrides::default(),
         // Saved off while another radio on its medium is on: at most one
@@ -3162,9 +3762,13 @@ pub fn interface_add(
         hello_s: None,
     };
     cfg.interfaces.push(Interface::Lora(l.clone()));
-    write_conf(&app, &cfg, &media)?;
+    write_conf(&app, &cfg, &media, &addrs)?;
     app.node.add_radio(l.clone())?;
-    interface_config(&Interface::Lora(l), &media, &node)
+    let active_addr = match l.addr {
+        Some(a) => Some(a),
+        None => held_media_and_addrs()?.1.get(name).copied(),
+    };
+    interface_config(&Interface::Lora(l), &media, active_addr)
 }
 
 /// Set radio interface `name` to `settings`: written to the node's
@@ -3174,13 +3778,17 @@ pub fn interface_add(
 pub fn interface_set(name: &str, settings: InterfaceSettings) -> Result<InterfaceConfig> {
     let app = app()?;
     let _g = app.conf.lock().expect("conf");
-    let media = held_media()?;
-    let node = unhex16(&app.me.id)?;
+    let (media, addrs) = held_media_and_addrs()?;
     let mut cfg = NodeConfig::load(&app.data.join("node.conf"))?;
-    let l = set_line(&mut cfg, name, &settings, &media)?;
-    write_conf(&app, &cfg, &media)?;
+    let active_addr = addrs.get(name).copied();
+    let l = set_line(&mut cfg, name, &settings, &media, active_addr)?;
+    write_conf(&app, &cfg, &media, &addrs)?;
     app.node.set_radio(l.clone())?;
-    interface_config(&Interface::Lora(l), &media, &node)
+    let reported_addr = match l.addr {
+        Some(a) => Some(a),
+        None => held_media_and_addrs()?.1.get(name).copied(),
+    };
+    interface_config(&Interface::Lora(l), &media, reported_addr)
 }
 
 /// Remove radio interface `name` (spec/app.md §8, Adding and removing):
@@ -3190,7 +3798,7 @@ pub fn interface_set(name: &str, settings: InterfaceSettings) -> Result<Interfac
 pub fn interface_remove(name: &str) -> Result<()> {
     let app = app()?;
     let _g = app.conf.lock().expect("conf");
-    let media = held_media()?;
+    let (media, addrs) = held_media_and_addrs()?;
     let id = InterfaceId::new(name)?;
     // The node ends the stream as it removes the interface; one it refuses
     // to remove keeps its stream.
@@ -3198,7 +3806,7 @@ pub fn interface_remove(name: &str) -> Result<()> {
     app.attached.lock().expect("radio").remove(name);
     let mut cfg = NodeConfig::load(&app.data.join("node.conf"))?;
     cfg.interfaces.retain(|i| *i.id() != id);
-    write_conf(&app, &cfg, &media)
+    write_conf(&app, &cfg, &media, &addrs)
 }
 
 /// Attach the RNode the application reaches as radio interface `name`'s
@@ -3263,6 +3871,22 @@ fn held_media() -> Result<Vec<(String, node::invite::RadioParams)>> {
     query(|_, client| Ok(client.status()?.media))
 }
 
+#[allow(clippy::type_complexity)]
+fn held_media_and_addrs() -> Result<(
+    Vec<(String, node::invite::RadioParams)>,
+    BTreeMap<String, u16>,
+)> {
+    query(|_, client| {
+        let st = client.status()?;
+        let addrs = st
+            .radio
+            .into_iter()
+            .filter_map(|(name, stats)| stats.addr.map(|a| (name, a)))
+            .collect();
+        Ok((st.media, addrs))
+    })
+}
+
 fn medium((name, p): &(String, node::invite::RadioParams)) -> Medium {
     Medium {
         name: name.clone(),
@@ -3285,11 +3909,11 @@ fn params(p: &node::invite::RadioParams) -> RadioParams {
 }
 
 /// Interface line `i` as a saved interface, its radio on a medium among
-/// `media`, its address derived from node id `node` if its line has none.
+/// `media`, using its active address from the daemon when `l.addr` is `None`.
 fn interface_config(
     i: &Interface,
     media: &[(String, node::invite::RadioParams)],
-    node: &[u8; 16],
+    active_addr: Option<u16>,
 ) -> Result<InterfaceConfig> {
     let kind = match i {
         Interface::Quic(q) => InterfaceKind::Quic {
@@ -3324,7 +3948,9 @@ fn interface_config(
                 params: params(&l.overrides.apply(&m.1)),
                 overridden: !l.overrides.is_empty(),
                 txp: l.txp,
-                addr: l.addr.unwrap_or_else(|| derived_addr(node)),
+                addr: l.addr.or(active_addr).ok_or_else(|| {
+                    anyhow!("interface {} has no configured or active address", l.id)
+                })?,
             }
         }
     };
@@ -3334,33 +3960,28 @@ fn interface_config(
     })
 }
 
-/// An address for a new interface on `medium` of node `node`: the derived
-/// one if no interface of `cfg` is on it, else a free one at random
-/// (spec/link.md, Conventions).
-fn free_addr(cfg: &NodeConfig, medium: &str, node: &[u8; 16]) -> u16 {
+/// A free uniformly random 2-byte address on `medium`, avoiding both
+/// explicitly configured addresses and active ephemeral addresses of local
+/// interfaces on `medium` (spec/link.md, Conventions).
+fn free_addr(cfg: &NodeConfig, medium: &str, active: &BTreeMap<String, u16>) -> Result<u16> {
     let used: Vec<u16> = cfg
         .lora_interfaces()
         .filter(|l| l.medium == medium)
-        .map(|l| l.addr.unwrap_or_else(|| derived_addr(node)))
+        .filter_map(|l| l.addr.or_else(|| active.get(l.id.as_str()).copied()))
         .collect();
-    if used.is_empty() {
-        return derived_addr(node);
-    }
-    loop {
-        let a = rand::random::<u16>();
-        if !used.contains(&a) && a != derived_addr(node) {
-            return a;
-        }
-    }
+    random_free_addr(&used)
 }
 
 /// Set radio interface `name`'s line in `cfg` to `s`, on a medium among
-/// `media`: the line as it is now.
+/// `media`: the line as it is now. Preserves ephemeral (`addr: None`) mode when
+/// the interface had no explicit address and `s.addr` matches its current
+/// `active_addr`.
 fn set_line(
     cfg: &mut NodeConfig,
     name: &str,
     s: &InterfaceSettings,
     media: &[(String, node::invite::RadioParams)],
+    active_addr: Option<u16>,
 ) -> Result<LoraInterface> {
     let (_, m) = media
         .iter()
@@ -3376,7 +3997,11 @@ fn set_line(
         })
         .ok_or_else(|| anyhow!("this node has no radio interface {name}"))?;
     l.txp = s.txp;
-    l.addr = Some(s.addr);
+    l.addr = if l.addr.is_none() && active_addr == Some(s.addr) {
+        None
+    } else {
+        Some(s.addr)
+    };
     l.medium = s.medium.clone();
     l.overrides = overrides;
     l.off = !s.on;
@@ -3415,6 +4040,7 @@ fn write_conf(
     app: &App,
     cfg: &NodeConfig,
     media: &[(String, node::invite::RadioParams)],
+    active_addrs: &BTreeMap<String, u16>,
 ) -> Result<()> {
     let text = cfg.render();
     let held: Vec<node::invite::Medium> = media
@@ -3425,7 +4051,27 @@ fn write_conf(
             radio: *radio,
         })
         .collect();
-    NodeConfig::parse(&text)?.resolve_lora(&held, &unhex16(&app.me.id)?)?;
+    let parsed = NodeConfig::parse(&text)?;
+    parsed.resolve_lora(&held)?;
+    // Reject explicit addresses that collide with another local interface's
+    // live ephemeral address on the same medium before overwriting `node.conf`.
+    let lora: Vec<&LoraInterface> = parsed.lora_interfaces().collect();
+    for l in &lora {
+        let Some(a) = l.addr else { continue };
+        for o in &lora {
+            if o.id == l.id || o.medium != l.medium {
+                continue;
+            }
+            let other_addr = o.addr.or_else(|| active_addrs.get(o.id.as_str()).copied());
+            ensure!(
+                other_addr != Some(a),
+                "interfaces {} and {} share address {a} on medium {}",
+                o.id,
+                l.id,
+                l.medium
+            );
+        }
+    }
     write_atomically(&app.data.join("node.conf"), &text)
 }
 
@@ -3534,7 +4180,6 @@ mod tests {
     }
 
     const BASE: &str = "name p\ninterface quic0 quic [::]:0\nunicast_receiver chat\n";
-    const NODE: [u8; 16] = [0x11; 16];
 
     fn text_line(src: NodeId, text: &str, at: u32) -> Line {
         Line {
@@ -3546,6 +4191,7 @@ mod tests {
             delivery: None,
             attempts: None,
             meta: None,
+            reactions: Vec::new(),
         }
     }
 
@@ -3561,6 +4207,42 @@ mod tests {
         assert!(message(text_line(me, "hi", 0), me).mine);
     }
 
+    #[test]
+    fn a_message_maps_reactions_with_mine_flag() {
+        let (me, bob) = (NodeId([1; 16]), NodeId([2; 16]));
+        let mut l = text_line(bob, "hi", 1_800_000_000);
+        l.reactions = vec![
+            node::chat::Reaction {
+                from: bob,
+                emoji: "👍".into(),
+                at: 1_800_000_010,
+            },
+            node::chat::Reaction {
+                from: me,
+                emoji: "❤️".into(),
+                at: 1_800_000_020,
+            },
+        ];
+        let m = message(l, me);
+        assert_eq!(
+            m.reactions,
+            vec![
+                Reaction {
+                    from: hex_id(bob),
+                    mine: false,
+                    emoji: "👍".into(),
+                    at_s: 1_800_000_010,
+                },
+                Reaction {
+                    from: hex_id(me),
+                    mine: true,
+                    emoji: "❤️".into(),
+                    at_s: 1_800_000_020,
+                },
+            ]
+        );
+    }
+
     /// A finished download: `plain` encrypted as a blob of `kind`, then
     /// taken into `cache` as [`download_attachment`] does.
     fn download_into(
@@ -3573,6 +4255,7 @@ mod tests {
         let key = [4; 32];
         let (cipher, blob) = node::blob::encrypt_bytes(plain, &key, tag).unwrap();
         let desc = node::chat::AttachmentDescriptor {
+            format: blob.format,
             media_kind: kind,
             mime: "image/png".into(),
             blob_id: blob.blob_id,
@@ -3644,12 +4327,85 @@ mod tests {
             let (key, res) = download_into(cache, tmp.path(), video, &received);
             res.expect("not a photo");
             assert_eq!(cache.read_bytes(key).unwrap(), received);
+
+            // Legacy format 0x01 unpadded attachments remain decryptable and cacheable.
+            let tag = GroupTag([1; 16]);
+            let blob_key = [5; 32];
+            let (ct_v1, meta_v1) = node::blob::encrypt_bytes_with_format(
+                &received,
+                &blob_key,
+                tag,
+                node::blob::BLOB_FORMAT_V1,
+            )
+            .unwrap();
+            let desc_v1 = node::chat::AttachmentDescriptor {
+                format: meta_v1.format,
+                media_kind: video,
+                mime: "video/mp4".into(),
+                blob_id: meta_v1.blob_id,
+                key: blob_key,
+                plaintext_size: meta_v1.plaintext_size,
+                ciphertext_size: meta_v1.ciphertext_size,
+                width: 1,
+                height: 1,
+                duration_ms: 0,
+                preview: vec![],
+                caption: String::new(),
+            };
+            let v1_file = tmp.path().join("download_v1.tmp");
+            std::fs::write(&v1_file, ct_v1).unwrap();
+            let v1_scoped = ScopedAttachmentKey::new(tag, &desc_v1);
+            cache_ciphertext(cache, tag, &desc_v1, v1_scoped, &v1_file)
+                .expect("legacy format 0x01 attachment decrypts and caches");
+            assert_eq!(cache.read_bytes(v1_scoped).unwrap(), received);
+
+            // Format 0x02 blob with a non-zero padding byte is rejected and leaves nothing cached.
+            let mut bad_plain = vec![0u8; node::blob::MIN_PADDED_PLAIN_LEN as usize];
+            bad_plain[..16].fill(0x42);
+            bad_plain[16] = 0x01; // non-zero padding byte
+            let bad_ct = node::blob::encrypt_chunk(
+                &blob_key,
+                tag,
+                node::blob::BLOB_FORMAT_V2,
+                0,
+                true,
+                &bad_plain,
+            )
+            .unwrap();
+            let bad_id: [u8; 32] = {
+                use sha2::Digest as _;
+                sha2::Sha256::digest(&bad_ct).into()
+            };
+            let bad_desc = node::chat::AttachmentDescriptor {
+                format: node::chat::ATTACHMENT_FORMAT_V2,
+                media_kind: video,
+                mime: "video/mp4".into(),
+                blob_id: bad_id,
+                key: blob_key,
+                plaintext_size: 16,
+                ciphertext_size: bad_ct.len() as u32,
+                width: 1,
+                height: 1,
+                duration_ms: 0,
+                preview: vec![],
+                caption: String::new(),
+            };
+            let bad_file = tmp.path().join("download_bad_pad.tmp");
+            std::fs::write(&bad_file, bad_ct).unwrap();
+            let bad_scoped = ScopedAttachmentKey::new(tag, &bad_desc);
+            assert!(cache_ciphertext(cache, tag, &bad_desc, bad_scoped, &bad_file).is_err());
+            assert_eq!(
+                cache.touch(bad_scoped),
+                None,
+                "nothing cached on bad padding"
+            );
         }
     }
 
     #[test]
     fn a_photo_over_the_receive_limit_is_not_downloaded() {
         let desc = |media_kind, plaintext_size| node::chat::AttachmentDescriptor {
+            format: node::chat::ATTACHMENT_FORMAT_V2,
             media_kind,
             mime: "image/jpeg".into(),
             blob_id: [3; 32],
@@ -3675,6 +4431,7 @@ mod tests {
         let tag = GroupTag([1; 16]);
         let sender = NodeId([2; 16]);
         let desc = node::chat::AttachmentDescriptor {
+            format: node::chat::ATTACHMENT_FORMAT_V1,
             media_kind: node::chat::MediaKind::Photo,
             mime: "image/png".into(),
             blob_id: [3; 32],
@@ -3734,6 +4491,7 @@ mod tests {
         ] {
             let mut line = text_line(other, "", 77);
             line.attachment = Some(node::chat::AttachmentDescriptor {
+                format: node::chat::ATTACHMENT_FORMAT_V1,
                 media_kind: kind,
                 mime: "image/webp".into(),
                 blob_id: [1; 32],
@@ -3812,7 +4570,7 @@ mod tests {
     fn lines_are_saved_interfaces() {
         let media = vec![("air".to_owned(), air())];
         let cfg = NodeConfig::parse(BASE).unwrap();
-        let q = interface_config(&cfg.interfaces[0], &media, &NODE).unwrap();
+        let q = interface_config(&cfg.interfaces[0], &media, None).unwrap();
         assert_eq!(
             q,
             InterfaceConfig {
@@ -3829,7 +4587,7 @@ mod tests {
         };
         l.overrides.spreading_factor = Some(7);
         l.off = true;
-        let r = interface_config(&usb, &media, &NODE).unwrap();
+        let r = interface_config(&usb, &media, Some(0x1111)).unwrap();
         let InterfaceKind::Rnode {
             transport,
             device,
@@ -3852,12 +4610,12 @@ mod tests {
         assert!(overridden);
         let e = format!(
             "{:#}",
-            interface_config(&line("x", "tcp:1", None), &media, &NODE).unwrap_err()
+            interface_config(&line("x", "tcp:1", None), &media, None).unwrap_err()
         );
         assert!(e.contains("not ble: or usb:"), "{e}");
         let e = format!(
             "{:#}",
-            interface_config(&line("x", "ble:1", None), &[], &NODE).unwrap_err()
+            interface_config(&line("x", "ble:1", None), &[], None).unwrap_err()
         );
         assert!(e.contains("doesn't hold"), "{e}");
     }
@@ -3876,13 +4634,13 @@ mod tests {
             params: params(&air()),
             on: true,
         };
-        let l = set_line(&mut cfg, "r", &s, &media).unwrap();
+        let l = set_line(&mut cfg, "r", &s, &media, Some(7)).unwrap();
         assert!(l.overrides.is_empty());
         assert_eq!((l.txp, l.addr, l.off), (10, Some(9), false));
         s.params.spreading_factor = 7;
         s.params.duty = 0.0125;
         s.on = false;
-        let l = set_line(&mut cfg, "r", &s, &media).unwrap();
+        let l = set_line(&mut cfg, "r", &s, &media, Some(9)).unwrap();
         assert_eq!(
             l.overrides,
             RadioOverrides {
@@ -3899,30 +4657,62 @@ mod tests {
             "{}",
             cfg.render()
         );
+        // Ephemeral (`addr: None`) stays ephemeral when `s.addr` matches the
+        // active ephemeral address, and pins `Some(...)` only when changed.
+        cfg.interfaces.push(line("e", "ble:2", None));
+        let mut e_settings = InterfaceSettings {
+            txp: 12,
+            addr: 0x3333,
+            medium: "air".into(),
+            params: params(&air()),
+            on: false,
+        };
+        let l = set_line(&mut cfg, "e", &e_settings, &media, Some(0x3333)).unwrap();
+        assert_eq!(l.addr, None);
+        e_settings.addr = 0x4444;
+        let l = set_line(&mut cfg, "e", &e_settings, &media, Some(0x3333)).unwrap();
+        assert_eq!(l.addr, Some(0x4444));
         s.params.duty = 0.0;
-        let e = format!("{:#}", set_line(&mut cfg, "r", &s, &media).unwrap_err());
+        let e = format!(
+            "{:#}",
+            set_line(&mut cfg, "r", &s, &media, Some(9)).unwrap_err()
+        );
         assert!(e.contains("above 0"), "{e}");
         s.params.duty = 0.01;
         s.medium = "nope".into();
-        let e = format!("{:#}", set_line(&mut cfg, "r", &s, &media).unwrap_err());
+        let e = format!(
+            "{:#}",
+            set_line(&mut cfg, "r", &s, &media, Some(9)).unwrap_err()
+        );
         assert!(e.contains("no radio medium nope"), "{e}");
         s.medium = "air".into();
-        let e = format!("{:#}", set_line(&mut cfg, "q", &s, &media).unwrap_err());
+        let e = format!(
+            "{:#}",
+            set_line(&mut cfg, "q", &s, &media, None).unwrap_err()
+        );
         assert!(e.contains("no radio interface q"), "{e}");
     }
 
-    /// The first interface on a medium takes the derived address; a later
-    /// one a free one.
+    /// A new interface gets a uniformly random free address avoiding other
+    /// local interfaces on the same medium (explicit or active ephemeral).
     #[test]
     fn a_new_interface_gets_a_free_address() {
         let mut cfg = NodeConfig::parse(BASE).unwrap();
-        assert_eq!(free_addr(&cfg, "air", &NODE), 0x1111);
-        cfg.interfaces.push(line("a", "ble:1", None));
-        for _ in 0..100 {
-            let a = free_addr(&cfg, "air", &NODE);
-            assert_ne!(a, 0x1111);
+        let mut active = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for _ in 0..8 {
+            seen.insert(free_addr(&cfg, "air", &active).unwrap());
         }
-        assert_eq!(free_addr(&cfg, "other", &NODE), 0x1111);
+        assert!(seen.len() > 1, "free_addr should draw randomly");
+        cfg.interfaces.push(line("a", "ble:1", None));
+        active.insert("a".to_owned(), 0x1111);
+        cfg.interfaces.push(line("b", "ble:2", Some(0x2222)));
+        for _ in 0..100 {
+            let a = free_addr(&cfg, "air", &active).unwrap();
+            assert_ne!(a, 0x1111);
+            assert_ne!(a, 0x2222);
+        }
+        assert!(free_addr(&cfg, "other", &active).is_ok());
     }
 
     #[test]
@@ -3991,5 +4781,181 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    struct MockPushTransport {
+        issuer_up: bool,
+        fail_register: bool,
+        issuer_checks: usize,
+        registers: Vec<(String, String, Vec<GroupTag>)>,
+        unregisters: usize,
+    }
+
+    impl MockPushTransport {
+        fn new(issuer_up: bool) -> Self {
+            Self {
+                issuer_up,
+                fail_register: false,
+                issuer_checks: 0,
+                registers: Vec::new(),
+                unregisters: 0,
+            }
+        }
+    }
+
+    impl PushTransport for MockPushTransport {
+        fn issuer_is_up(&mut self) -> Result<bool> {
+            self.issuer_checks += 1;
+            Ok(self.issuer_up)
+        }
+
+        fn push_register(&mut self, url: String, token: String, tags: Vec<GroupTag>) -> Result<()> {
+            self.registers.push((url, token, tags));
+            if self.fail_register {
+                bail!("push disabled")
+            }
+            Ok(())
+        }
+
+        fn push_unregister(&mut self) -> Result<()> {
+            self.unregisters += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn push_worker_offline_does_not_spin_and_syncs_on_issuer_up() {
+        let mut st = PushWorkerState::default();
+        let mut tx = MockPushTransport::new(false);
+        let t0 = Instant::now();
+        let tag = GroupTag([0x11; 16]);
+
+        st.on_set(
+            &mut tx,
+            "https://push.example.com/u".into(),
+            "token_0123456789abcdef".into(),
+            vec![tag],
+            t0,
+        )
+        .unwrap();
+        assert!(tx.registers.is_empty());
+        assert!(
+            !st.is_registered_and_synced(),
+            "offline worker has not been acknowledged by the issuer yet"
+        );
+        assert!(
+            st.next_retry_at.is_none(),
+            "offline worker must sleep at 0 Hz with no retry timer"
+        );
+
+        // Issuer comes up -> status_changed triggers immediate sync.
+        tx.issuer_up = true;
+        st.on_status_changed(&mut tx, vec![tag], t0 + Duration::from_secs(1));
+        assert_eq!(tx.registers.len(), 1);
+        assert!(st.is_registered_and_synced());
+        assert!(st.next_retry_at.is_none());
+
+        // Subsequent unchanged status/tag notifications do zero IPC/register calls.
+        let checks_before = tx.issuer_checks;
+        st.on_tags_changed(&mut tx, vec![tag], t0 + Duration::from_secs(2));
+        st.on_status_changed(&mut tx, vec![tag], t0 + Duration::from_secs(3));
+        assert_eq!(tx.issuer_checks, checks_before);
+        assert_eq!(tx.registers.len(), 1);
+    }
+
+    #[test]
+    fn push_worker_respects_backoff_and_clears_timer_when_offline() {
+        let mut st = PushWorkerState::default();
+        let mut tx = MockPushTransport::new(true);
+        tx.fail_register = true;
+        let t0 = Instant::now();
+        let t1 = GroupTag([0x11; 16]);
+        let t2 = GroupTag([0x22; 16]);
+
+        assert!(
+            st.on_set(
+                &mut tx,
+                "https://push.example.com/u".into(),
+                "token_0123456789abcdef".into(),
+                vec![t1],
+                t0,
+            )
+            .is_err()
+        );
+        assert_eq!(tx.registers.len(), 1);
+        assert!(!st.is_registered_and_synced());
+        assert_eq!(st.backoff, PUSH_BACKOFF_MIN);
+        assert_eq!(st.next_retry_at, Some(t0 + PUSH_BACKOFF_MIN));
+
+        // Unchanged tags or unrelated status_seq bumps while issuer stays up MUST NOT bypass backoff.
+        st.on_tags_changed(&mut tx, vec![t1], t0 + Duration::from_secs(1));
+        st.on_status_changed(&mut tx, vec![t1], t0 + Duration::from_secs(2));
+        assert_eq!(tx.registers.len(), 1);
+
+        // Once retry_due fires, worker retries and doubles backoff.
+        st.on_retry_due(&mut tx, t0 + PUSH_BACKOFF_MIN);
+        assert_eq!(tx.registers.len(), 2);
+        assert_eq!(st.backoff, PUSH_BACKOFF_MIN * 2);
+
+        // Going offline clears retry timer so worker stops spinning while offline.
+        tx.issuer_up = false;
+        st.on_status_changed(
+            &mut tx,
+            vec![t1],
+            t0 + PUSH_BACKOFF_MIN + Duration::from_secs(1),
+        );
+        assert!(st.next_retry_at.is_none());
+
+        // Coming back online retries immediately and succeeds once server allows it.
+        tx.issuer_up = true;
+        tx.fail_register = false;
+        st.on_status_changed(
+            &mut tx,
+            vec![t1, t2],
+            t0 + PUSH_BACKOFF_MIN + Duration::from_secs(2),
+        );
+        assert_eq!(tx.registers.len(), 3);
+        assert_eq!(tx.registers[2].2, vec![t1, t2]);
+        assert!(st.is_registered_and_synced());
+
+        // Clear unregisters cleanly.
+        st.on_clear(&mut tx);
+        assert_eq!(tx.unregisters, 1);
+        assert!(st.desired.is_none());
+        assert!(!st.is_registered_and_synced());
+    }
+
+    #[test]
+    fn chat_loop_reconnects_after_client_transport_error() {
+        struct StopGuard;
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                let _ = stop();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = StopGuard;
+        let node_dir = dir.path().join("node");
+        start(node_dir.to_str().unwrap(), "phone").unwrap();
+        assert!(status().is_ok());
+
+        // Inject a broken client into the live chat loop (simulating a
+        // transport error closing the socketpair) and verify the failed call
+        // closes it while the very next call transparently reconnects.
+        let injected_err = query(|_, client| {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+            let broken = Client::from_stream(ours, CHAT)?;
+            drop(theirs);
+            *client = broken;
+            let res = client.peers();
+            assert!(client.is_closed());
+            res
+        });
+        assert!(injected_err.is_err());
+
+        // Subsequent UI calls must recover automatically without restarting the node.
+        assert!(status().is_ok());
+        assert!(peers().is_ok());
+        stop().unwrap();
     }
 }

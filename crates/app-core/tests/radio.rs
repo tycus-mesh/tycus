@@ -79,6 +79,18 @@ fn boot(name: &str) -> Option<u16> {
     radio(name).and_then(|(_, _, b)| b)
 }
 
+fn iface_addr(name: &str) -> u16 {
+    app_core::interfaces()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.name == name)
+        .map(|i| match i.kind {
+            InterfaceKind::Rnode { addr, .. } => addr,
+            InterfaceKind::Quic { .. } => panic!("{name} is a radio"),
+        })
+        .unwrap()
+}
+
 fn names() -> Vec<String> {
     app_core::interfaces()
         .unwrap()
@@ -93,7 +105,7 @@ fn radio_interfaces_are_added_set_and_removed_at_once() {
     let data = tmp.path().join("phone");
     let paths = Paths { data: data.clone() };
     daemon::create_data_dir(&data).unwrap();
-    let key = NodeKey::load_or_create(&paths.key()).unwrap();
+    NodeKey::load_or_create(&paths.key()).unwrap();
     // As `start` creates a phone node, but for the listening address.
     let text = "name phone\ninterface quic0 quic 127.0.0.1:0\nunicast_receiver chat\n";
     std::fs::write(data.join("node.conf"), text).unwrap();
@@ -121,18 +133,29 @@ fn radio_interfaces_are_added_set_and_removed_at_once() {
     assert_eq!(names(), ["quic0"]);
     let conf = || std::fs::read_to_string(data.join("node.conf")).unwrap();
 
-    // Two radios, added at once, one on each medium: each the first on its
-    // medium, so each at the derived address. Neither runs until a stream
+    // Two radios, added at once, one on each medium: unconfigured (`addr: None`)
+    // interfaces stay ephemeral in `node.conf` and draw random addresses on fresh
+    // start rather than deriving from the node id. Neither runs until a stream
     // is attached.
-    let derived = node::config::derived_addr(&key.node_id());
-    assert_eq!(app_core::suggest_addr("air").unwrap(), derived);
     let ble = app_core::interface_add("ble0", Transport::Ble, "6F1C", "air", 14, None).unwrap();
-    let InterfaceKind::Rnode { addr, on, .. } = ble.kind else {
+    let InterfaceKind::Rnode {
+        addr: ble_initial_addr,
+        on,
+        ..
+    } = ble.kind
+    else {
         panic!("a radio")
     };
-    assert_eq!((addr, on), (derived, true));
-    let usb = app_core::interface_add("usb0", Transport::Usb, "239a:8029:E2A1", "air2", 10, None)
-        .unwrap();
+    assert!(on);
+    let usb = app_core::interface_add(
+        "usb0",
+        Transport::Usb,
+        "239a:8029:E2A1",
+        "air2",
+        10,
+        Some(0x2345),
+    )
+    .unwrap();
     let InterfaceKind::Rnode {
         addr: usb_addr,
         params,
@@ -141,28 +164,35 @@ fn radio_interfaces_are_added_set_and_removed_at_once() {
     else {
         panic!("a radio")
     };
-    assert_eq!(usb_addr, derived);
-    // With one on the medium, the suggestion is a free address: not the
-    // derived one, which is taken.
-    assert_ne!(app_core::suggest_addr("air").unwrap(), derived);
+    assert_eq!(usb_addr, 0x2345);
+    // With ble0 on "air", suggested addresses avoid ble0's active address.
+    for _ in 0..16 {
+        assert_ne!(app_core::suggest_addr("air").unwrap(), ble_initial_addr);
+    }
     assert!(
-        conf().contains(&format!(
-            "interface ble0 lora app ble:6F1C txp 14 addr {derived} medium air\n"
-        )),
+        conf().contains("interface ble0 lora app ble:6F1C txp 14 medium air\n"),
+        "{}",
+        conf()
+    );
+    assert!(
+        conf()
+            .contains("interface usb0 lora app usb:239a:8029:E2A1 txp 10 addr 9029 medium air2\n"),
         "{}",
         conf()
     );
     assert_eq!(names(), ["quic0", "ble0", "usb0"]);
-    // A binding or a name used already, a medium not held, a second radio
-    // on, on a medium where one is on: refused, and nothing written. The
-    // node's reason passes through.
+    // A binding or a name used already, a medium not held, or an explicit
+    // address colliding with an existing live ephemeral interface on the same
+    // medium: refused before writing `node.conf`. The node's reason passes
+    // through.
     let before = conf();
-    for (name, dev, medium) in [
-        ("ble1", "6F1C", "air2"),
-        ("usb0", "1", "air2"),
-        ("ble1", "1", "nope"),
+    for (name, dev, medium, addr) in [
+        ("ble1", "6F1C", "air2", None),
+        ("usb0", "1", "air2", None),
+        ("ble1", "1", "nope", None),
+        ("ble1", "1", "air", Some(ble_initial_addr)),
     ] {
-        assert!(app_core::interface_add(name, Transport::Ble, dev, medium, 14, None).is_err());
+        assert!(app_core::interface_add(name, Transport::Ble, dev, medium, 14, addr).is_err());
     }
     assert_eq!(conf(), before);
     assert_eq!(radio("ble0"), Some((true, false, None)));
@@ -185,12 +215,15 @@ fn radio_interfaces_are_added_set_and_removed_at_once() {
 
     // Attached: both start. Each fresh start takes one past the node's
     // latest epoch, whichever interface took it (spec/link.md,
-    // Conventions).
+    // Conventions). `ble0` has an ephemeral address; `usb0` keeps its
+    // explicit override `0x2345`.
     attach_fake("ble0");
     until("ble0 to start", || running("ble0"));
     attach_fake("usb0");
     until("usb0 to start", || running("usb0"));
     assert_eq!((boot("ble0"), boot("usb0")), (Some(0), Some(1)));
+    let ble_boot0_addr = iface_addr("ble0");
+    assert_eq!(iface_addr("usb0"), 0x2345);
 
     // One loses its RNode: it stops, the other runs on.
     app_core::radio_detach("ble0").unwrap();
@@ -200,11 +233,41 @@ fn radio_interfaces_are_added_set_and_removed_at_once() {
         app_core::radio_push("ble0", b"x").is_err(),
         "nothing attached"
     );
-    // Back: it resumes, at the epoch it had (spec/link.md, Stopping and
-    // starting an interface).
+    // Back: it resumes, at the epoch and ephemeral address it had
+    // (spec/link.md, Stopping and starting an interface).
     attach_fake("ble0");
     until("ble0 to start again", || running("ble0"));
     assert_eq!(boot("ble0"), Some(0));
+    assert_eq!(iface_addr("ble0"), ble_boot0_addr);
+
+    // Toggling an ephemeral (`addr: None`) interface off and back on via
+    // `interface_set` (passing back its current active address) must keep it
+    // ephemeral in `node.conf` and resume at the same boot epoch and address.
+    let mut ble_settings = InterfaceSettings {
+        txp: 14,
+        addr: ble_boot0_addr,
+        medium: "air".into(),
+        params: params.clone(),
+        on: false,
+    };
+    app_core::interface_set("ble0", ble_settings.clone()).unwrap();
+    assert!(
+        conf().contains("interface ble0 lora app ble:6F1C txp 14 medium air off\n"),
+        "ephemeral interface must not be pinned to static addr on toggle: {}",
+        conf()
+    );
+    until("ble0 to stop when off", || !running("ble0"));
+    ble_settings.on = true;
+    app_core::interface_set("ble0", ble_settings.clone()).unwrap();
+    assert!(
+        conf().contains("interface ble0 lora app ble:6F1C txp 14 medium air\n"),
+        "{}",
+        conf()
+    );
+    attach_fake("ble0");
+    until("ble0 to resume when turned back on", || running("ble0"));
+    assert_eq!(boot("ble0"), Some(0));
+    assert_eq!(iface_addr("ble0"), ble_boot0_addr);
 
     // An override, written and applied at once: a new epoch once a stream
     // is attached again.

@@ -1351,7 +1351,7 @@ impl<P: Ord + Clone + Debug> Scheduler<P> {
     ) -> Option<Transmit<L, P>> {
         self.fail_expired(now);
         let (_, id, link) = self
-            .due_heads(now, &path)
+            .due_heads(now, self.cfg.concurrency, &path)
             .into_iter()
             .min_by_key(|(class, id, _)| (*class, *id))?;
         Some(self.start(id, link))
@@ -1375,8 +1375,23 @@ impl<P: Ord + Clone + Debug> Scheduler<P> {
         now: Time,
         path: impl Fn(&P, usize) -> Option<L>,
     ) -> Option<(Transmit<L, P>, Vec<Transmit<L, P>>)> {
+        self.poll_one_with_peers_capped(now, self.cfg.concurrency, path)
+    }
+
+    /// Like [`Scheduler::poll_one_with_peers`], but caps per-neighbor in-flight
+    /// attempts (including pending-durable completions) at `max_concurrency`
+    /// (clamped to [`Config::concurrency`]). Used by half-duplex datagram
+    /// interfaces (which keep at most 1 attempt per neighbor while awaiting a
+    /// custody reply) sharing a scheduler whose stream links pipeline more.
+    #[allow(clippy::type_complexity)]
+    pub fn poll_one_with_peers_capped<L>(
+        &mut self,
+        now: Time,
+        max_concurrency: usize,
+        path: impl Fn(&P, usize) -> Option<L>,
+    ) -> Option<(Transmit<L, P>, Vec<Transmit<L, P>>)> {
         self.fail_expired(now);
-        let mut heads = self.due_heads(now, &path);
+        let mut heads = self.due_heads(now, max_concurrency, &path);
         let at = (0..heads.len()).min_by_key(|i| (heads[*i].0, heads[*i].1))?;
         let (_, first, link) = heads.swap_remove(at);
         let e = &self.slots[&first].entry;
@@ -1395,19 +1410,20 @@ impl<P: Ord + Clone + Debug> Scheduler<P> {
         Some((first, others))
     }
 
-    /// (class, id, link) of every candidate [`Scheduler::poll_transmit`]
-    /// would start at `now` with `path`: the due stream heads of each
-    /// neighbor with room for another attempt, that `path` names a link
-    /// for.
+    /// (class, id, link) of every candidate at `now` with `path` for each
+    /// neighbor under `max_concurrency.min(self.cfg.concurrency)` attempts in
+    /// flight.
     fn due_heads<L>(
         &self,
         now: Time,
+        max_concurrency: usize,
         path: &impl Fn(&P, usize) -> Option<L>,
     ) -> Vec<(Class, EntryId, L)> {
+        let cap = max_concurrency.min(self.cfg.concurrency);
         let mut out = Vec::new();
         for peer in self.index.peers.keys() {
             let (flying, heads) = self.heads(peer);
-            if flying + self.freed(peer) >= self.cfg.concurrency {
+            if flying + self.freed(peer) >= cap {
                 continue;
             }
             for id in heads {
@@ -1508,13 +1524,26 @@ impl<P: Ord + Clone + Debug> Scheduler<P> {
     /// a driver that forgets settled entries on its own schedule wakes for
     /// tries with this and for expiries with [`Scheduler::next_expiry`].
     pub fn next_try<L>(&self, path: impl Fn(&P, usize) -> Option<L>) -> Option<Time> {
+        self.next_try_capped(self.cfg.concurrency, path)
+    }
+
+    /// Like [`Scheduler::next_try`], but matches
+    /// [`Scheduler::poll_one_with_peers_capped`] by capping per-neighbor
+    /// in-flight attempts at `max_concurrency` (clamped to
+    /// [`Config::concurrency`]).
+    pub fn next_try_capped<L>(
+        &self,
+        max_concurrency: usize,
+        path: impl Fn(&P, usize) -> Option<L>,
+    ) -> Option<Time> {
+        let cap = max_concurrency.min(self.cfg.concurrency);
         let path = &path;
         self.index
             .peers
             .keys()
             .flat_map(move |peer| {
                 let (flying, heads) = self.heads(peer);
-                let open = flying + self.freed(peer) < self.cfg.concurrency;
+                let open = flying + self.freed(peer) < cap;
                 heads
                     .into_iter()
                     .map(|id| &self.slots[&id])

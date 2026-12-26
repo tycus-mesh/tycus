@@ -52,7 +52,7 @@ fn a_member_away_past_the_lifetime_catches_up_from_the_mailbox() {
     for x in ["alice", "mbox", "bob"] {
         n.configure(x, "ttl 3\nslack 0.3\n");
     }
-    n.configure("mbox", "mailbox 67108864\n");
+    n.configure("mbox", "mailbox 8388608\n");
     for x in ["alice", "mbox", "bob"] {
         n.start(x);
     }
@@ -71,15 +71,11 @@ fn a_member_away_past_the_lifetime_catches_up_from_the_mailbox() {
             &n.id("mbox"),
         ])
         .line();
-    wait_until("initial Join awaiting operator approval", || {
-        dropped(&n, "mbox", "mailbox_join_unapproved") == 1
+    // Open admission: mbox admits the new group immediately without mailbox_allow.
+    wait_until("mbox serving the new group", || {
+        rows(&n, "mbox", "mailbox_groups") == 1
     });
-    assert_eq!(rows(&n, "mbox", "mailbox_groups"), 0);
-    n.approve_mailbox_group("mbox", &tag, "alice");
     let t = n.cli(&["invite", &n.dir("alice"), "--chat", &tag]).line();
-    n.sync_until("alice", "mbox serving the approved group", |n| {
-        rows(n, "mbox", "mailbox_groups") == 1
-    });
     n.join(&n.dir("bob"), &t).line();
     let want = {
         let mut v = vec![n.id("alice"), n.id("bob")];
@@ -159,7 +155,7 @@ fn a_live_message_waits_for_the_key_rotations_missed_while_away() {
     for x in ["alice", "mbox", "bob"] {
         n.configure(x, "ttl 3\nslack 0.3\n");
     }
-    n.configure("mbox", "mailbox 67108864\n");
+    n.configure("mbox", "mailbox 8388608\n");
     for x in ["alice", "mbox", "bob"] {
         n.start(x);
     }
@@ -170,9 +166,8 @@ fn a_live_message_waits_for_the_key_rotations_missed_while_away() {
     let tag = n
         .cli(&["chat", "create", &alice, "room", "--mailboxes", &mbox])
         .line();
-    n.approve_mailbox_group("mbox", &tag, "alice");
     let t = n.cli(&["invite", &alice, "--chat", &tag]).line();
-    n.sync_until("alice", "mbox serving the approved group", |n| {
+    n.sync_until("alice", "mbox serving the group", |n| {
         rows(n, "mbox", "mailbox_groups") == 1
     });
     n.join(&n.dir("bob"), &t).line();
@@ -232,7 +227,7 @@ fn a_round_pulls_through_batches_of_the_members_own_messages() {
     for x in ["alice", "mbox", "bob"] {
         n.configure(x, "ttl 3\nslack 0.3\n");
     }
-    n.configure("mbox", "mailbox 67108864\n");
+    n.configure("mbox", "mailbox 8388608\n");
     for x in ["alice", "mbox", "bob"] {
         n.start(x);
     }
@@ -250,9 +245,8 @@ fn a_round_pulls_through_batches_of_the_members_own_messages() {
             &n.id("mbox"),
         ])
         .line();
-    n.approve_mailbox_group("mbox", &tag, "alice");
     let t = n.cli(&["invite", &n.dir("alice"), "--chat", &tag]).line();
-    n.sync_until("alice", "mbox serving the approved group", |n| {
+    n.sync_until("alice", "mbox serving the group", |n| {
         rows(n, "mbox", "mailbox_groups") == 1
     });
     n.join(&n.dir("bob"), &t).line();
@@ -315,7 +309,7 @@ fn a_joiner_already_online_pulls_initial_group_meta_on_subscribe() {
     n.init("alice", true);
     n.init("mbox", false);
     n.init("bob", false);
-    n.configure("mbox", "mailbox 67108864\n");
+    n.configure("mbox", "mailbox 8388608\n");
     for x in ["alice", "mbox", "bob"] {
         n.start(x);
     }
@@ -342,9 +336,8 @@ fn a_joiner_already_online_pulls_initial_group_meta_on_subscribe() {
             &n.id("mbox"),
         ])
         .line();
-    n.approve_mailbox_group("mbox", &tag, "alice");
     let offer = n.cli(&["chat", "offer", &n.dir("alice"), &tag]).line();
-    n.sync_until("alice", "mbox serving the approved group", |n| {
+    n.sync_until("alice", "mbox serving the group", |n| {
         rows(n, "mbox", "mailbox_groups") == 1
     });
 
@@ -469,7 +462,7 @@ fn live_traffic_before_pull_finishes_does_not_skip_missed_messages() {
     for x in ["alice", "mbox", "bob"] {
         n.configure(x, "ttl 3\nslack 0.3\n");
     }
-    n.configure("mbox", "mailbox 67108864\n");
+    n.configure("mbox", "mailbox 8388608\n");
     for x in ["alice", "mbox", "bob"] {
         n.start(x);
     }
@@ -488,9 +481,8 @@ fn live_traffic_before_pull_finishes_does_not_skip_missed_messages() {
             &n.id("mbox"),
         ])
         .line();
-    n.approve_mailbox_group("mbox", &tag, "alice");
     let t = n.cli(&["invite", &n.dir("alice"), "--chat", &tag]).line();
-    n.sync_until("alice", "mbox serving the approved group", |n| {
+    n.sync_until("alice", "mbox serving the group", |n| {
         rows(n, "mbox", "mailbox_groups") == 1
     });
     n.join(&n.dir("bob"), &t).line();
@@ -646,8 +638,8 @@ fn mutable_mailboxes_cli_migration_revoke_readd_and_offgrid_look_back() {
     for x in ["alice", "mbox1", "mbox2", "bob"] {
         n.configure(x, "ttl 3\nslack 0.3\n");
     }
-    n.configure("mbox1", "mailbox 67108864\nrefresh 2\n");
-    n.configure("mbox2", "mailbox 67108864\nrefresh 2\n");
+    n.configure("mbox1", "mailbox 8388608\nrefresh 2\n");
+    n.configure("mbox2", "mailbox 8388608\nrefresh 2\n");
     for x in ["alice", "mbox1", "mbox2", "bob"] {
         n.start(x);
     }
@@ -681,10 +673,6 @@ fn mutable_mailboxes_cli_migration_revoke_readd_and_offgrid_look_back() {
         sub_cursor(&n, "bob", &tag).is_some(),
         "live delivery advanced cursor while off-grid"
     );
-
-    // Approve tag on both mailboxes.
-    n.approve_mailbox_group("mbox1", &tag, "alice");
-    n.approve_mailbox_group("mbox2", &tag, "alice");
 
     // Wait for bob to have routes to both mailboxes.
     for mb in ["mbox1", "mbox2"] {
@@ -868,9 +856,12 @@ fn full_mailbox_sends_join_refused_v15_and_rolls_back_post_welcome() {
     n.init("mbox_ok", false);
     n.init("mbox_full", false);
     n.init("bob", false);
-    n.configure("mbox_ok", "mailbox 67108864\n");
-    // Exactly 1 group cap (64 MiB): second group is refused as full.
-    n.configure("mbox_full", "mailbox 67108864\n");
+    n.configure("mbox_ok", "mailbox 8388608\n");
+    // Exactly 1 group cap: second group is refused as full.
+    n.configure(
+        "mbox_full",
+        &format!("mailbox {}\n", node::config::MAILBOX_GROUP_BYTES),
+    );
     for x in ["alice", "mbox_ok", "mbox_full", "bob"] {
         n.start(x);
     }
@@ -881,7 +872,7 @@ fn full_mailbox_sends_join_refused_v15_and_rolls_back_post_welcome() {
     }
 
     // Occupy mbox_full's single group slot with a filler conversation.
-    let filler = n
+    let _filler = n
         .cli(&[
             "chat",
             "create",
@@ -890,9 +881,6 @@ fn full_mailbox_sends_join_refused_v15_and_rolls_back_post_welcome() {
             "--mailboxes",
             &n.id("mbox_full"),
         ])
-        .line();
-    n.approve_mailbox_group("mbox_full", &filler, "alice");
-    n.cli(&["chat", "mailboxes", &n.dir("alice"), &filler, "--sync"])
         .line();
     wait_until("mbox_full occupied by filler", || {
         rows(&n, "mbox_full", "mailbox_groups") == 1
@@ -909,7 +897,6 @@ fn full_mailbox_sends_join_refused_v15_and_rolls_back_post_welcome() {
             &n.id("mbox_ok"),
         ])
         .line();
-    n.approve_mailbox_group("mbox_ok", &tag, "alice");
     let offer = n.cli(&["chat", "offer", &n.dir("alice"), &tag]).line();
     n.sync_until("alice", "mbox_ok serving main", |n| {
         rows(n, "mbox_ok", "mailbox_groups") == 1
@@ -923,8 +910,7 @@ fn full_mailbox_sends_join_refused_v15_and_rolls_back_post_welcome() {
     n.sync_until("alice", "bob added", |n| n.roster("alice", &tag) == want);
     n.sync_until("bob", "bob joined", |n| n.roster("bob", &tag) == want);
 
-    // Approve main on mbox_full, then try to add mbox_full post-Welcome.
-    n.approve_mailbox_group("mbox_full", &tag, "alice");
+    // Try to add mbox_full post-Welcome.
     let both = format!("{},{}", n.id("mbox_ok"), n.id("mbox_full"));
     n.cli(&["chat", "mailboxes", &n.dir("alice"), &tag, "--set", &both])
         .line();
@@ -963,7 +949,7 @@ fn a_look_back_batch_that_ends_on_the_cursor_is_not_a_loop() {
         n.configure(x, "ttl 3\nslack 0.3\n");
     }
     for x in ["mbox1", "mbox2"] {
-        n.configure(x, "mailbox 67108864\n");
+        n.configure(x, "mailbox 8388608\n");
     }
     for x in ["alice", "mbox1", "mbox2", "bob"] {
         n.start(x);
@@ -985,9 +971,6 @@ fn a_look_back_batch_that_ends_on_the_cursor_is_not_a_loop() {
             &both,
         ])
         .line();
-    for mb in ["mbox1", "mbox2"] {
-        n.approve_mailbox_group(mb, &tag, "alice");
-    }
     let t = n.cli(&["invite", &n.dir("alice"), "--chat", &tag]).line();
     n.sync_until("alice", "both mailboxes serving the group", |n| {
         rows(n, "mbox1", "mailbox_groups") == 1 && rows(n, "mbox2", "mailbox_groups") == 1

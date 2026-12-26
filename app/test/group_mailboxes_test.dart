@@ -77,11 +77,29 @@ void main() {
         mailboxSummary(const [homeMb], peers: const [], issuer: homeMb),
         '1 mailbox · Home server',
       );
+      expect(
+        mailboxSummary(
+          const [homeMb],
+          peers: const [],
+          issuer: homeMb,
+          unconfirmed: const [homeMb],
+        ),
+        '1 mailbox · Home server · pending confirmation',
+      );
+      expect(
+        mailboxSummary(
+          const [],
+          peers: const [],
+          issuer: homeMb,
+          fullRefused: const [homeMb],
+        ),
+        'None (off-grid only) · full server removed',
+      );
     },
   );
 
   testWidgets(
-    'off-grid admin sees group tag, empty state, and off-grid sync when other members exist',
+    'off-grid admin sees empty state, no approval group-tag tile, and off-grid sync when other members exist',
     (tester) async {
       final f = FakeFacade()
         ..meValue = const Me(id: me, name: 'Admin')
@@ -104,8 +122,6 @@ void main() {
       await tester.pumpWidget(_harness(f, const MembersScreen(id: tag)));
       await tester.pumpAndSettle();
 
-      // Group tag lives only on the Mailboxes page, not duplicated on MembersScreen.
-      expect(find.text('Group tag for home server approval'), findsNothing);
       expect(find.text('None (off-grid only)'), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('mailboxes tile')));
@@ -116,8 +132,8 @@ void main() {
       // Admin of a multi-member off-grid group can re-broadcast `[]`.
       expect(find.byKey(const Key('sync mailboxes')), findsOneWidget);
       expect(find.text('Sync off-grid list'), findsOneWidget);
-      expect(find.byKey(const Key('mailbox screen group tag')), findsOneWidget);
-      expect(find.text('Group tag for home server approval'), findsOneWidget);
+      expect(find.byKey(const Key('mailbox screen group tag')), findsNothing);
+      expect(find.text('Group tag for home server approval'), findsNothing);
 
       // Solo off-grid admin has nobody to broadcast to, so sync tile is hidden.
       f.convs = [
@@ -176,7 +192,6 @@ void main() {
       await tester.pumpWidget(_harness(f, const MembersScreen(id: 'c_member')));
       await tester.pumpAndSettle();
 
-      expect(find.text('Group tag for home server approval'), findsNothing);
       expect(
         find.text('2 mailboxes · home (home server) +1 more'),
         findsOneWidget,
@@ -367,7 +382,10 @@ void main() {
     await tester.tap(find.byKey(const Key('sync mailboxes')));
     await tester.pumpAndSettle();
     expect(f.calls.last, 'refreshGroupMailboxes $tag');
-    expect(find.text('Mailbox sync sent'), findsOneWidget);
+    expect(
+      find.text('Retry queued — waiting for mailbox confirmation'),
+      findsOneWidget,
+    );
 
     // Remove customMb: cancel does nothing, confirm removes.
     await tester.tap(find.byKey(const ValueKey('mailbox remove $customMb')));
@@ -497,7 +515,10 @@ void main() {
 
     await tester.tap(find.byKey(const Key('sync mailboxes')));
     await tester.pumpAndSettle();
-    expect(find.text('Mailbox sync sent'), findsNothing);
+    expect(
+      find.text('Retry queued — waiting for mailbox confirmation'),
+      findsNothing,
+    );
     expect(find.textContaining('revocation limit reached'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('add mailbox')));
@@ -560,5 +581,122 @@ void main() {
     expect(find.text('Maximum of 8 mailboxes reached'), findsOneWidget);
     final tile = tester.widget<ListTile>(find.byKey(const Key('add mailbox')));
     expect(tile.enabled, isFalse);
+  });
+
+  testWidgets(
+    'admin sees Confirmed, Pending confirmation, and Unreachable status chips, plus full-refused card with Dismiss',
+    (tester) async {
+      final f = FakeFacade()
+        ..meValue = const Me(id: me, name: 'Admin')
+        ..statusValue = statusWithHome
+        ..peerList = const [
+          Peer(id: homeMb, name: 'home', up: true),
+          Peer(id: relayMb, name: 'relay', up: true),
+          Peer(id: customMb, name: 'down-relay', up: false),
+        ]
+        ..convs = [
+          conv(
+            tag,
+            'Team',
+            members: const [me, bob],
+            isAdmin: true,
+            mailboxes: const [homeMb, relayMb, customMb],
+            unconfirmedMailboxes: const [relayMb, customMb],
+            fullRefusedMailboxes: const [homeMb],
+          ),
+        ];
+
+      await tester.pumpWidget(_harness(f, const GroupMailboxesScreen(id: tag)));
+      await tester.pumpAndSettle();
+
+      // Full-refused warning card at top names the removed mailbox and dismisses cleanly.
+      expect(find.byKey(const Key('mailbox full notice')), findsOneWidget);
+      expect(
+        find.text('home (home server) was full and removed from this chat'),
+        findsOneWidget,
+      );
+
+      // Per-mailbox status chips reflect confirmed, pending (auto-retrying), and unreachable.
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('mailbox status $homeMb')),
+          matching: find.text('Confirmed'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('mailbox status $relayMb')),
+          matching: find.text('Pending confirmation'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Retrying automatically'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('mailbox status $customMb')),
+          matching: find.text('Unreachable'),
+        ),
+        findsOneWidget,
+      );
+
+      // Dismissing full-refused notice calls facade and removes card.
+      await tester.tap(find.byKey(const Key('dismiss mailbox full notice')));
+      await tester.pumpAndSettle();
+      expect(f.calls, contains('dismissMailboxFullNotices $tag'));
+      expect(find.byKey(const Key('mailbox full notice')), findsNothing);
+
+      // Going completely offline marks reachable unconfirmed mailbox as Unreachable.
+      f.statusValue = const Status(
+        issuer: homeMb,
+        canInvite: true,
+        linksUp: [],
+        held: [],
+        dropped: [],
+        interfaces: [],
+      );
+      f.tick();
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('mailbox status $relayMb')),
+          matching: find.text('Unreachable'),
+        ),
+        findsOneWidget,
+      );
+      // Confirmed mailbox stays Confirmed even while offline.
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('mailbox status $homeMb')),
+          matching: find.text('Confirmed'),
+        ),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets('off-grid empty mailbox sync still shows Mailbox sync sent', (
+    tester,
+  ) async {
+    final f = FakeFacade()
+      ..meValue = const Me(id: me, name: 'Admin')
+      ..statusValue = statusWithHome
+      ..convs = [
+        conv(
+          tag,
+          'Off-grid',
+          members: const [me, bob],
+          isAdmin: true,
+          hasMailbox: false,
+          mailboxes: const [],
+        ),
+      ];
+
+    await tester.pumpWidget(_harness(f, const GroupMailboxesScreen(id: tag)));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('sync mailboxes')));
+    await tester.pumpAndSettle();
+    expect(find.text('Mailbox sync sent'), findsOneWidget);
   });
 }

@@ -327,6 +327,7 @@ void main() {
             text: 'hi',
             atS: 0,
             originTag: 'c1',
+            reactions: [],
           ),
           Message(
             from: 'me',
@@ -336,6 +337,7 @@ void main() {
             atS: 0,
             delivery: 'sent',
             originTag: 'c1',
+            reactions: [],
           ),
           Message(
             from: 'me',
@@ -345,6 +347,7 @@ void main() {
             atS: 0,
             delivery: 'pending',
             originTag: 'c1',
+            reactions: [],
           ),
           Message(
             from: 'me',
@@ -354,6 +357,7 @@ void main() {
             atS: 0,
             delivery: 'delivered',
             originTag: 'c1',
+            reactions: [],
           ),
           Message(
             from: 'me',
@@ -363,6 +367,7 @@ void main() {
             atS: 0,
             delivery: 'stored',
             originTag: 'c1',
+            reactions: [],
           ),
           Message(
             from: 'me',
@@ -372,6 +377,7 @@ void main() {
             atS: 0,
             delivery: 'not_delivered',
             originTag: 'c1',
+            reactions: [],
           ),
         ],
       };
@@ -905,6 +911,7 @@ void main() {
       text: id,
       atS: 0,
       originTag: 'c1',
+      reactions: const [],
     );
     final f = FakeFacade()
       ..statusValue = joined
@@ -975,6 +982,7 @@ void main() {
             text: 'a',
             atS: s(yesterday),
             originTag: 'c1',
+            reactions: const [],
           ),
           Message(
             from: 'bob1',
@@ -983,6 +991,7 @@ void main() {
             text: 'b',
             atS: s(now),
             originTag: 'c1',
+            reactions: const [],
           ),
           Message(
             from: 'bob1',
@@ -991,6 +1000,7 @@ void main() {
             text: 'c',
             atS: s(now),
             originTag: 'c1',
+            reactions: const [],
           ),
           Message(
             from: 'aa11bb22cc33dd44',
@@ -1000,6 +1010,7 @@ void main() {
             atS: s(now),
             delivery: 'delivered',
             originTag: 'c1',
+            reactions: const [],
           ),
           Message(
             from: 'bob1',
@@ -1008,6 +1019,7 @@ void main() {
             text: 'e',
             atS: s(now),
             originTag: 'c1',
+            reactions: const [],
           ),
         ],
       };
@@ -1038,6 +1050,7 @@ void main() {
             text: 'hi',
             atS: 0,
             originTag: 'c1',
+            reactions: [],
           ),
         ],
       };

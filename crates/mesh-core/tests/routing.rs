@@ -879,15 +879,33 @@ fn owed_data_asks_again_at_the_sweep() {
 
 #[test]
 fn an_announces_address_and_services_reach_the_table_and_resolve() {
+    use mesh_core::cred::{Credential, MAY_GATEWAY, encode_compact};
+
     let mut w = World::new(&["a", "b", "c"]);
     let addr: mesh_core::Host = "auth.example.com:7002".parse().unwrap();
+    let gw_cred = Credential::issue(
+        &origination_key(),
+        w.nodes[2].env.key.public(),
+        MAY_GATEWAY,
+        1,
+    );
     let node = &mut w.nodes[2];
     node.n
-        .set_announce(&mut node.env, Some(addr.clone()), vec!["gateway".into()])
+        .set_announce(
+            &mut node.env,
+            Some(addr.clone()),
+            vec!["gateway".into()],
+            Some(&gw_cred),
+        )
         .unwrap();
     let node = &mut w.nodes[1];
     node.n
-        .set_announce(&mut node.env, None, vec!["gateway".into(), "echo".into()])
+        .set_announce(
+            &mut node.env,
+            None,
+            vec!["gateway".into(), "echo".into()],
+            None,
+        )
         .unwrap();
     w.start();
     w.link(0, 1);
@@ -898,6 +916,7 @@ fn an_announces_address_and_services_reach_the_table_and_resolve() {
     let ann = r.announce.unwrap();
     assert_eq!(ann.addr, Some(addr));
     assert_eq!(ann.services, ["gateway"]);
+    assert_eq!(ann.gateway_cred, Some(encode_compact(&gw_cred)));
     // The nearest offering it; this node for its own; none for no one.
     assert_eq!(a.resolve("gateway"), Some(b));
     assert_eq!(a.resolve("echo"), Some(b));
@@ -910,7 +929,7 @@ fn an_announces_address_and_services_reach_the_table_and_resolve() {
     w.advance(1);
     let node = &mut w.nodes[1];
     node.n
-        .set_announce(&mut node.env, None, vec!["gateway".into()])
+        .set_announce(&mut node.env, None, vec!["gateway".into()], None)
         .unwrap();
     w.run();
     let a = &w.nodes[0].n;
@@ -919,11 +938,259 @@ fn an_announces_address_and_services_reach_the_table_and_resolve() {
     // Too much to fit one announce is refused, and so is a bad name.
     let many: Vec<String> = (0..7).map(|i| format!("{i:016}")).collect();
     let node = &mut w.nodes[1];
-    assert!(node.n.set_announce(&mut node.env, None, many).is_err());
     assert!(
         node.n
-            .set_announce(&mut node.env, None, vec!["Bad".into()])
+            .set_announce(&mut node.env, None, many, None)
             .is_err()
+    );
+    assert!(
+        node.n
+            .set_announce(&mut node.env, None, vec!["Bad".into()], None)
+            .is_err()
+    );
+}
+
+#[test]
+fn gateway_announce_validation_covers_origination_credentials_and_revocation() {
+    use mesh_core::Refusal;
+    use mesh_core::cred::{Credential, MAY_ADD, MAY_GATEWAY, encode_compact};
+    use mesh_core::msg::NetMessage;
+    use mesh_core::node::net_revocation_id;
+
+    let mut w = World::new(&["recv", "origination", "gw", "std", "admin"]);
+    w.start();
+    w.link(0, 1);
+    let orig_key = origination_key();
+    let addr: mesh_core::Host = "192.0.2.1:4433".parse().unwrap();
+
+    let make = |signer: &ModelledKey,
+                addr: Option<mesh_core::Host>,
+                gateway_cred: Option<[u8; mesh_core::cred::COMPACT_CRED_LEN]>,
+                seq: u64| {
+        let id = Modelled.node_id_of(&signer.public());
+        let mut m = NetMessage {
+            id: mesh_core::msg_id(id, seq),
+            kind: Kind::Announce,
+            src: id,
+            dest: Dest::Neighbors,
+            hop_limit: 16,
+            hops: 0,
+            router_join: false,
+            age_ms: 0,
+            lifetime_s: 600,
+            priority: 1,
+            cap: None,
+            cap_ref: None,
+            payload: Announce {
+                seq,
+                addr,
+                services: vec!["gateway".into()],
+                gateway_cred,
+                metric: 0,
+            }
+            .encode()
+            .unwrap(),
+            auth: None,
+        };
+        m.sign(signer);
+        m.encode().unwrap()
+    };
+
+    let from = w.id(1);
+    let deliver = |w: &mut World, bytes: &[u8]| {
+        let node = &mut w.nodes[0];
+        node.n.deliver_net(&mut node.env, from, bytes).unwrap()
+    };
+
+    // 1. Origination node gateway announce with 0 B cred: accepted.
+    assert_eq!(
+        deliver(&mut w, &make(&orig_key, Some(addr.clone()), None, 10)),
+        IngressOutcome::Accepted
+    );
+    assert_eq!(
+        w.nodes[0]
+            .n
+            .route_table()
+            .unwrap()
+            .route(w.id(1))
+            .unwrap()
+            .announce
+            .unwrap()
+            .addr,
+        Some(addr.clone())
+    );
+
+    // 2. Origination node carrying a gateway_cred: refused as Malformed.
+    let self_cred = Credential::issue(&orig_key, orig_key.public(), MAY_GATEWAY, 1);
+    assert_eq!(
+        deliver(
+            &mut w,
+            &make(
+                &orig_key,
+                Some(addr.clone()),
+                Some(encode_compact(&self_cred)),
+                11
+            )
+        ),
+        IngressOutcome::Rejected(Refusal::Malformed)
+    );
+
+    // 3. Non-origination node without gateway_cred: refused as Unauthorized.
+    let gw_key = ModelledKey(w.id(2));
+    assert_eq!(
+        deliver(&mut w, &make(&gw_key, Some(addr.clone()), None, 1)),
+        IngressOutcome::Rejected(Refusal::Unauthorized)
+    );
+    assert!(w.nodes[0].n.route_table().unwrap().route(w.id(2)).is_none());
+
+    // 4. Non-origination node with MAY_ADD only (lacks MAY_GATEWAY): Unauthorized.
+    let admin_key = ModelledKey(w.id(4));
+    let admin_only = Credential::issue(&orig_key, admin_key.public(), MAY_ADD, 2);
+    assert_eq!(
+        deliver(
+            &mut w,
+            &make(
+                &admin_key,
+                Some(addr.clone()),
+                Some(encode_compact(&admin_only)),
+                1
+            )
+        ),
+        IngressOutcome::Rejected(Refusal::Unauthorized)
+    );
+
+    // 5. Non-origination node with flags=0 cred: Unauthorized.
+    let std_key = ModelledKey(w.id(3));
+    let std_cred = Credential::issue(&orig_key, std_key.public(), 0, 3);
+    assert_eq!(
+        deliver(
+            &mut w,
+            &make(
+                &std_key,
+                Some(addr.clone()),
+                Some(encode_compact(&std_cred)),
+                1
+            )
+        ),
+        IngressOutcome::Rejected(Refusal::Unauthorized)
+    );
+
+    // 6. Non-origination node with MAY_GATEWAY signed by admin (not origination): Unauthorized.
+    let forged_by_admin = Credential::issue(&admin_key, gw_key.public(), MAY_GATEWAY, 4);
+    assert_eq!(
+        deliver(
+            &mut w,
+            &make(
+                &gw_key,
+                Some(addr.clone()),
+                Some(encode_compact(&forged_by_admin)),
+                2
+            )
+        ),
+        IngressOutcome::Rejected(Refusal::Unauthorized)
+    );
+
+    // 7. Non-origination node with valid depth-1 MAY_GATEWAY cred: Accepted.
+    let gw_cred = Credential::issue(&orig_key, gw_key.public(), MAY_GATEWAY, 5);
+    assert_eq!(
+        deliver(
+            &mut w,
+            &make(
+                &gw_key,
+                Some(addr.clone()),
+                Some(encode_compact(&gw_cred)),
+                3
+            )
+        ),
+        IngressOutcome::Accepted
+    );
+    assert_eq!(
+        w.nodes[0]
+            .n
+            .route_table()
+            .unwrap()
+            .route(w.id(2))
+            .unwrap()
+            .announce
+            .unwrap()
+            .addr,
+        Some(addr.clone())
+    );
+
+    // 8. Another node reusing gw's compact cred (wrong subject): Unauthorized.
+    assert_eq!(
+        deliver(
+            &mut w,
+            &make(
+                &std_key,
+                Some(addr.clone()),
+                Some(encode_compact(&gw_cred)),
+                2
+            )
+        ),
+        IngressOutcome::Rejected(Refusal::Unauthorized)
+    );
+
+    // 9. Bad signature in compact cred: Unauthorized.
+    let mut bad_sig = encode_compact(&gw_cred);
+    bad_sig[69] ^= 1;
+    assert_eq!(
+        deliver(&mut w, &make(&gw_key, Some(addr.clone()), Some(bad_sig), 4)),
+        IngressOutcome::Rejected(Refusal::Unauthorized)
+    );
+
+    // 10. Revoking gw drops its route and refuses future announces as Revoked.
+    let rev = NetRevocation::issue(&orig_key, w.id(2));
+    {
+        let node = &mut w.nodes[0];
+        let mut rm = NetMessage {
+            id: net_revocation_id(&rev.encode()),
+            kind: Kind::NetRevoke,
+            src: orig_key.public()[..16].try_into().map(NodeId).unwrap(),
+            dest: Dest::Neighbors,
+            hop_limit: 1,
+            hops: 0,
+            router_join: false,
+            age_ms: 0,
+            lifetime_s: 600,
+            priority: 2,
+            cap: None,
+            cap_ref: None,
+            payload: rev.encode(),
+            auth: None,
+        };
+        rm.sign(&orig_key);
+        assert_eq!(
+            node.n
+                .deliver_net(&mut node.env, from, &rm.encode().unwrap())
+                .unwrap(),
+            IngressOutcome::Accepted
+        );
+    }
+    assert!(w.nodes[0].n.route_table().unwrap().route(w.id(2)).is_none());
+    assert_eq!(
+        deliver(
+            &mut w,
+            &make(
+                &gw_key,
+                Some(addr.clone()),
+                Some(encode_compact(&gw_cred)),
+                5
+            )
+        ),
+        IngressOutcome::Rejected(Refusal::Revoked)
+    );
+
+    // 11. Un-enrolled receiver (origination == None) refuses gateway announces as Unauthorized
+    //     while still accepting addressless announces.
+    w.nodes[0].env.origination = None;
+    assert_eq!(
+        deliver(&mut w, &make(&orig_key, Some(addr.clone()), None, 3)),
+        IngressOutcome::Rejected(Refusal::Unauthorized)
+    );
+    assert_eq!(
+        deliver(&mut w, &make(&std_key, None, None, 10)),
+        IngressOutcome::Accepted
     );
 }
 

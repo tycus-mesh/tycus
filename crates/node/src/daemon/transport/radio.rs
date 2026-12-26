@@ -557,7 +557,13 @@ impl Radio {
         let seed = key.seed_zeroizing();
         let secret = pairkey::secret(&seed);
         let announce_s = cfg.core.announce_s;
-        let sched = crate::daemon::step::sched_config(cfg)?;
+        // Datagram (radio) links are polled via `poll_one_with_peers_capped(..., 1, ...)`
+        // and `next_try_capped(1, ...)`, enforcing at most 1 attempt in flight per
+        // radio neighbor even when the shared scheduler pipelines stream links.
+        let sched = ls::Config {
+            concurrency: 1,
+            ..crate::daemon::step::sched_config(cfg)?
+        };
         let tuned = tune(l, s, node, &secret, announce_s, &sched)?;
         Ok(Self {
             iface: l.id.clone(),
@@ -622,6 +628,7 @@ impl Radio {
             State::Running(r) => Some(r.boot),
             _ => None,
         };
+        s.addr = Some(self.tuned.link.me);
         s.neighbors = self
             .reported
             .iter()
@@ -797,33 +804,50 @@ impl Radio {
     }
 
     /// Start the interface, its device open (spec/link.md, Stopping and
-    /// starting an interface). `boot`: a fresh start at that boot epoch,
-    /// which the daemon has persisted, on a new link with no bindings.
-    /// `None`: it resumes the link kept from its stop, at the epoch and
-    /// sequence number that link had, its bindings up. Either way a new
+    /// starting an interface). `fresh`: `Some((boot, addr))` starts afresh at
+    /// that persisted boot epoch on a new link with no bindings (updating the
+    /// interface's active address to `addr` when `Some`, e.g. a newly drawn
+    /// ephemeral address); `None` resumes the link kept from its stop, at the
+    /// address, epoch, and sequence number that link had, its bindings up and
+    /// returned as [`LinkChange::Bound`] so the daemon brings their paths and
+    /// routes up before the interface is observed started. Either way a new
     /// task, which asks for its LinkHello at once.
-    pub(super) fn start(&mut self, boot: Option<u16>) -> Result<()> {
+    pub(super) fn start(
+        &mut self,
+        fresh: Option<(u16, Option<Addr>)>,
+        active: &dyn Fn(&LinkId) -> Option<usize>,
+    ) -> Result<Vec<LinkChange>> {
         let State::Opened(dev) = std::mem::replace(&mut self.state, State::Stopped) else {
             bail!("interface {}: started with no device open", self.iface);
         };
-        let link = match (boot, self.kept.take()) {
+        let resumed = fresh.is_none();
+        let (link, resume_events) = match (fresh, self.kept.take()) {
             (None, Some(mut link)) => {
                 link.resume(crate::clock::now_us());
-                link
+                let events = link.take_events();
+                (link, events)
             }
-            (Some(boot), _) => {
+            (Some((boot, addr)), _) => {
+                if let Some(addr) = addr {
+                    if self.tuned.link.me != addr {
+                        self.collisions.clear();
+                    }
+                    self.tuned.link.me = addr;
+                }
                 self.digests.clear();
-                radio_link::Link::new(
-                    radio_link::Config {
-                        boot,
-                        ..self.tuned.link.clone()
-                    },
-                    &self.sched,
-                )?
+                (
+                    radio_link::Link::new(
+                        radio_link::Config {
+                            boot,
+                            ..self.tuned.link.clone()
+                        },
+                        &self.sched,
+                    )?,
+                    Vec::new(),
+                )
             }
             (None, None) => bail!("interface {}: no link to resume", self.iface),
         };
-        let resumed = boot.is_none();
         let boot = link.boot();
         self.stats = link.stats();
         self.generation += 1;
@@ -890,11 +914,15 @@ impl Radio {
             since: Instant::now(),
             boot,
         });
+        let changes = resume_events
+            .into_iter()
+            .flat_map(|e| self.on_event(e, active))
+            .collect();
         self.state_seq = self.state_seq.wrapping_add(1);
         if !self.owed.is_empty() {
             self.input(Input::Owed(self.owed.clone()));
         }
-        Ok(())
+        Ok(changes)
     }
 
     /// Hand the task `i`; nothing while stopped. A task that has stopped
@@ -1609,7 +1637,7 @@ mod tests {
         let dev = Device::configured(fake_rnode(cut.clone()), &RADIO).unwrap();
         let opened = r.on_opened(retry, Ok(dev));
         assert!(matches!(opened[..], [LinkChange::Opened { core: 0, .. }]));
-        r.start(Some(5)).unwrap();
+        r.start(Some((5, None)), &no_link).unwrap();
         assert_eq!(r.status().boot, Some(5));
         let task = r.generation;
 
@@ -1682,7 +1710,7 @@ mod tests {
             opened[..],
             [LinkChange::Opened { fresh: true, .. }]
         ));
-        r.start(Some(5)).unwrap();
+        r.start(Some((5, None)), &no_link).unwrap();
 
         // Two neighbors bound.
         let keys = [NodeKey::generate(), NodeKey::generate()];
@@ -1757,8 +1785,25 @@ mod tests {
             opened[..],
             [LinkChange::Opened { fresh: false, .. }]
         ));
-        r.start(None).unwrap();
+        let changes = r.start(None, &no_link).unwrap();
         assert_eq!(r.status().boot, Some(5));
+        assert!(
+            matches!(
+                changes[..],
+                [LinkChange::Bound {
+                    core: 0,
+                    addr: 2,
+                    peer: p,
+                    restarted: false,
+                }] if p == peer
+            ),
+            "kept bindings reported immediately on resume: {changes:?}"
+        );
+        assert_eq!(
+            neighbors(&r),
+            vec![ids[0]],
+            "kept neighbors visible before task reports"
+        );
         let task = r.generation;
         pump(&mut r, &mut rx, |_, g, rep| {
             g == task && matches!(rep, Report::Free)
@@ -1780,7 +1825,7 @@ mod tests {
             opened[..],
             [LinkChange::Opened { fresh: true, .. }]
         ));
-        assert!(r.start(None).is_err(), "nothing to resume");
+        assert!(r.start(None, &no_link).is_err(), "nothing to resume");
         r.shutdown();
     }
 
@@ -1818,7 +1863,7 @@ mod tests {
         assert!(r.on_opened(g, res).is_empty());
         let dev = Device::configured(fake_rnode(Arc::new(AtomicBool::new(false))), &RADIO).unwrap();
         assert!(!r.on_opened(r.generation, Ok(dev)).is_empty());
-        r.start(Some(0)).unwrap();
+        r.start(Some((0, None)), &no_link).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         let before = switches();
         assert!(!before.is_empty(), "no receive thread");
@@ -1882,7 +1927,7 @@ mod tests {
             r.on_opened(g, res)[..],
             [LinkChange::Opened { core: 0, .. }]
         ));
-        r.start(Some(0)).unwrap();
+        r.start(Some((0, None)), &no_link).unwrap();
         assert_eq!(r.status().boot, Some(0));
         r.shutdown();
     }
@@ -1965,7 +2010,7 @@ mod tests {
             r.on_opened(g, res)[..],
             [LinkChange::Opened { core: 0, .. }]
         ));
-        r.start(Some(0)).unwrap();
+        r.start(Some((0, None)), &no_link).unwrap();
         assert_eq!((r.status().boot, r.tuned.link.me), (Some(0), 3));
 
         // Off while started: stopped, and no try follows.
@@ -2038,7 +2083,7 @@ mod tests {
         assert!(r.on_opened(g, res).is_empty());
         let dev = Device::configured(fake_rnode(Arc::new(AtomicBool::new(false))), &RADIO).unwrap();
         assert!(!r.on_opened(r.generation, Ok(dev)).is_empty());
-        r.start(Some(5)).unwrap();
+        r.start(Some((5, None)), &no_link).unwrap();
         let task = r.generation;
         pump(&mut r, &mut rx, |_, g, rep| {
             assert_eq!(g, task);
@@ -2098,7 +2143,7 @@ mod tests {
         assert!(r.on_opened(g, res).is_empty());
         let dev = Device::configured(fake_rnode(Arc::new(AtomicBool::new(false))), &RADIO).unwrap();
         assert!(!r.on_opened(r.generation, Ok(dev)).is_empty());
-        r.start(Some(5)).unwrap();
+        r.start(Some((5, None)), &no_link).unwrap();
         let task = r.generation;
         pump(&mut r, &mut rx, |_, g, rep| {
             assert_eq!(g, task);
@@ -2147,5 +2192,52 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(pending_deliveries.load(Ordering::Acquire), 0);
         assert_eq!(pending_unbound.load(Ordering::Acquire), MAX_PENDING_UNBOUND);
+    }
+
+    #[test]
+    fn fresh_start_updates_ephemeral_address_while_resume_keeps_it() {
+        let (mut r, mut rx) = radio();
+
+        // First fresh start applies a newly drawn ephemeral address.
+        let cut = Arc::new(AtomicBool::new(false));
+        let dev = Device::configured(fake_rnode(cut.clone()), &RADIO).unwrap();
+        assert!(matches!(
+            r.on_opened(r.generation, Ok(dev))[..],
+            [LinkChange::Opened { fresh: true, .. }]
+        ));
+        r.start(Some((0, Some(0x4242))), &no_link).unwrap();
+        assert_eq!((r.status().boot, r.status().addr), (Some(0), Some(0x4242)));
+
+        // Stop and resume keeps both boot epoch and ephemeral address.
+        cut.store(true, Ordering::Relaxed);
+        pump(&mut r, &mut rx, |_, _, rep| {
+            matches!(rep, Report::RadioLost(_))
+        });
+        let dev = Device::configured(fake_rnode(Arc::new(AtomicBool::new(false))), &RADIO).unwrap();
+        assert!(matches!(
+            r.on_opened(r.generation, Ok(dev))[..],
+            [LinkChange::Opened { fresh: false, .. }]
+        ));
+        r.start(None, &no_link).unwrap();
+        assert_eq!((r.status().boot, r.status().addr), (Some(0), Some(0x4242)));
+
+        // A link-changing settings update discards kept state; the next fresh
+        // start takes a new boot epoch and a new ephemeral address.
+        let (l, mut s2) = line(
+            LoraDevice::Serial("/nonexistent/rnode".into()),
+            0x4242,
+            false,
+        );
+        s2.radio.spreading_factor = 9;
+        r.set(&l, &s2, &no_link).unwrap();
+        let dev =
+            Device::configured(fake_rnode(Arc::new(AtomicBool::new(false))), &s2.radio).unwrap();
+        assert!(matches!(
+            r.on_opened(r.generation, Ok(dev))[..],
+            [LinkChange::Opened { fresh: true, .. }]
+        ));
+        r.start(Some((1, Some(0x9999))), &no_link).unwrap();
+        assert_eq!((r.status().boot, r.status().addr), (Some(1), Some(0x9999)));
+        r.shutdown();
     }
 }

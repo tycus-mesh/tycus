@@ -24,8 +24,8 @@ const KEY: LinkKey = LinkKey([
 fuzz_target!(|data: &[u8]| {
     frame(data);
     if let Some(inner) = open(&KEY, TagLen::RADIO, data) {
-        assert_eq!(seal(&KEY, TagLen::RADIO, inner.to_vec()), data);
-        frame(inner);
+        assert_eq!(seal(&KEY, TagLen::RADIO, inner.clone()), data);
+        frame(&inner);
     }
 });
 

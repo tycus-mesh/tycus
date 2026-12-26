@@ -44,4 +44,9 @@ class SceneDelegate: FlutterSceneDelegate {
     super.sceneWillEnterForeground(scene)
     IncomingShare.shared.consumeIfPending()
   }
+
+  override func sceneDidEnterBackground(_ scene: UIScene) {
+    super.sceneDidEnterBackground(scene)
+    BackgroundRefreshCoordinator.shared.scheduleIfEnabled()
+  }
 }

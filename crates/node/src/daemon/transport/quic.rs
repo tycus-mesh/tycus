@@ -32,8 +32,8 @@ use crate::quic;
 /// Each listener's bound on connections in their opening exchange, and on
 /// new connections per source address per minute (spec/net.md, Connection:
 /// admission is bounded).
-const ADMIT_CONCURRENCY: usize = 8;
-const ADMIT_PER_MIN: f64 = 10.0;
+const ADMIT_CONCURRENCY: usize = 32;
+const ADMIT_PER_MIN: f64 = 120.0;
 /// Maximum concurrent blocking DNS lookups for unadmitted candidate gateways.
 const CANDIDATE_DNS_CONCURRENCY: usize = 4;
 
@@ -243,6 +243,10 @@ pub(in crate::daemon) struct Quic {
     /// Whether `msg-admin/1` delegated invites are advertised on this node's
     /// QUIC listeners (enabled whenever `cfg.enroll.is_some()`, spec/enroll.md §7).
     admin_enabled: bool,
+    /// When true (mobile background suspension), QUIC dialing and inbound
+    /// admission are paused and live QUIC links are closed cleanly so the home
+    /// server marks this device offline immediately for APNs push dispatch.
+    suspended: bool,
     events: Events,
 }
 
@@ -267,7 +271,13 @@ impl Quic {
         let ifaces = interfaces
             .iter()
             .map(|i| {
-                let ep = quic::endpoint_with(&tls, i.listen, blobs_enabled, admin_enabled)?;
+                let ep = quic::endpoint_with(
+                    &tls,
+                    i.listen,
+                    blobs_enabled,
+                    admin_enabled,
+                    cfg!(feature = "push"),
+                )?;
                 Ok((i.id.clone(), Endpoints::new(ep, i.listen)))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -293,6 +303,7 @@ impl Quic {
             #[cfg(feature = "blobs")]
             blob_server,
             admin_enabled,
+            suspended: false,
             events,
         })
     }
@@ -326,9 +337,25 @@ impl Quic {
         }
     }
 
+    #[cfg(all(test, feature = "blobs"))]
+    pub(in crate::daemon) fn primary_listen_addr(&self) -> Result<SocketAddr> {
+        Ok(self.ifaces[0].1.listener().local_addr()?)
+    }
+
     /// Outbound `msg-admin/1` dialer on the primary QUIC interface (spec/enroll.md §7).
     pub(in crate::daemon) fn admin_dialer(&self) -> AdminDialer {
         AdminDialer {
+            endpoint: self.ifaces[0].1.clone(),
+            tls: self.tls.clone(),
+            network: self.network.clone(),
+            revoked: self.revoked.clone(),
+        }
+    }
+
+    /// Outbound `msg-push/1` dialer on the primary QUIC interface.
+    #[cfg(feature = "push")]
+    pub(in crate::daemon) fn push_dialer(&self) -> PushDialer {
+        PushDialer {
             endpoint: self.ifaces[0].1.clone(),
             tls: self.tls.clone(),
             network: self.network.clone(),
@@ -350,7 +377,7 @@ impl Quic {
     /// connection (e.g. from a candidate gateway dial or inbound promotion),
     /// the dialer waits for that connection to close before redialing.
     fn maybe_dial(&mut self, link: usize, l: &Link) {
-        if self.dialers.contains_key(&link) {
+        if self.suspended || self.dialers.contains_key(&link) {
             return;
         }
         if let (true, Some(addr), Some(ep)) = (l.dial, l.addr.clone(), self.endpoint_of(l).cloned())
@@ -396,6 +423,9 @@ impl Quic {
     /// candidate gateway `id` at `addr`. Any previous in-flight attempt for
     /// `id` is cancelled immediately by dropping its `oneshot::Sender`.
     pub(super) fn dial_gateway(&mut self, attempt: u64, id: LinkId, addr: Host) {
+        if self.suspended {
+            return;
+        }
         let Some(ep) = self
             .ifaces
             .iter()
@@ -434,6 +464,10 @@ impl Quic {
         conn: quinn::Connection,
         admitted: quic::Admitted,
     ) -> Option<LinkChange> {
+        if self.suspended {
+            conn.close(0u32.into(), b"background");
+            return None;
+        }
         // Checked again here, on the loop: a record may have been taken
         // while the connection was in its exchange.
         if self.voided(&admitted) {
@@ -537,6 +571,10 @@ impl Quic {
                 None
             }
             QuicEvent::Accepted(iface, conn, admitted) => {
+                if self.suspended {
+                    conn.close(0u32.into(), b"background");
+                    return None;
+                }
                 let Ok(peer) = quic::peer_id(&conn) else {
                     return None;
                 };
@@ -566,7 +604,9 @@ impl Quic {
             QuicEvent::BlobAccepted(conn, peer, admitted) => {
                 // Register on the same event loop that applies network revocations.
                 // A later revocation will see this connection in the server's list.
-                if self.voided(&admitted) {
+                if self.suspended {
+                    conn.close(0u32.into(), b"background");
+                } else if self.voided(&admitted) {
                     conn.close(quic::CLOSE_REVOKED.into(), b"revoked");
                 } else if let Some(server) = &self.blob_server {
                     server.clone().serve_connection(conn, peer, admitted);
@@ -575,7 +615,9 @@ impl Quic {
                 }
                 None
             }
-            QuicEvent::DialFailed(link, failure) => Some(LinkChange::DialFailed(link, failure)),
+            QuicEvent::DialFailed(link, failure) => {
+                (!self.suspended).then_some(LinkChange::DialFailed(link, failure))
+            }
             QuicEvent::CandidateAdmitted {
                 attempt,
                 id,
@@ -583,6 +625,10 @@ impl Quic {
                 conn,
                 admitted,
             } => {
+                if self.suspended {
+                    conn.close(0u32.into(), b"background");
+                    return None;
+                }
                 let current = self.candidates.get(&id).map(|(a, _)| *a);
                 if current == Some(attempt) {
                     // Defer `sync_dialed()` until `add_link` runs synchronously
@@ -625,7 +671,7 @@ impl Quic {
                 id,
                 failure,
             } => {
-                if self.candidates.get(&id).map(|(a, _)| *a) != Some(attempt) {
+                if self.suspended || self.candidates.get(&id).map(|(a, _)| *a) != Some(attempt) {
                     return None;
                 }
                 self.candidates.remove(&id);
@@ -731,6 +777,42 @@ impl Quic {
 
     pub(super) fn connect_attempts(&self, link: usize) -> u64 {
         self.dials.lock().unwrap().get(&link).copied().unwrap_or(0)
+    }
+
+    /// Suspend QUIC transport (mobile background): stop all dialers and
+    /// candidate gateway attempts, close all live QUIC connections cleanly so
+    /// peers observe `CONNECTION_CLOSE` immediately instead of waiting for
+    /// `IDLE_TIMEOUT`, and reject new connections until [`Self::resume`].
+    pub(super) fn suspend(&mut self) {
+        self.suspended = true;
+        self.candidates.clear();
+        for (_, stop) in self.dialers.values() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.dialers.clear();
+        self.sync_dialed();
+        if let Some((_, conn, _)) = self.inbound.take() {
+            conn.close(0u32.into(), b"background");
+        }
+        for (conn, _) in self.conns.iter().flatten() {
+            conn.close(0u32.into(), b"background");
+        }
+        self.wake.notify_waiters();
+    }
+
+    /// Resume QUIC transport after [`Self::suspend`]: re-enable dialing and
+    /// inbound admission and restart dialers for all dialed stream links.
+    pub(super) fn resume(&mut self, links: &[Link]) {
+        if !self.suspended {
+            return;
+        }
+        self.suspended = false;
+        for (link, l) in links.iter().enumerate() {
+            if l.is_stream() {
+                self.maybe_dial(link, l);
+            }
+        }
+        self.wake.notify_waiters();
     }
 
     /// Rebind every ephemeral-port QUIC socket (`port == 0`) to a fresh OS
@@ -851,9 +933,14 @@ fn spawn_accept(
                 let until = started + quic::ADMIT_TIMEOUT;
                 let addr = inc.remote_address();
                 let tx_handover = tx.clone();
+                enum Handover {
+                    Admin(quinn::Connection, NodeId, quic::Admitted),
+                    #[cfg(feature = "push")]
+                    Push(quinn::Connection, NodeId, quic::Admitted),
+                }
                 // The slot pays for the opening exchange only: the permit goes
                 // out of scope here, before an accepted connection is served.
-                let admin = {
+                let handover = {
                     let _permit = permit;
                     async move {
                         let conn = match tokio::time::timeout_at(until, inc).await {
@@ -877,9 +964,13 @@ fn spawn_accept(
                         let is_blob = alpn.as_deref() == Some(tls::BLOB_ALPN);
                         #[cfg(not(feature = "blobs"))]
                         let is_blob = false;
+                        #[cfg(feature = "push")]
+                        let is_push = alpn.as_deref() == Some(tls::PUSH_ALPN);
+                        #[cfg(not(feature = "push"))]
+                        let is_push = false;
                         let is_admin = alpn.as_deref() == Some(tls::ADMIN_ALPN);
                         let is_node = alpn.as_deref() == Some(tls::ALPN);
-                        if !is_blob && !is_admin && !is_node {
+                        if !is_blob && !is_admin && !is_push && !is_node {
                             conn.close(0u32.into(), b"unsupported alpn");
                             return None;
                         }
@@ -920,10 +1011,14 @@ fn spawn_accept(
                         }
                         if is_admin {
                             if admin_enabled {
-                                return Some((conn, NodeId(peer), admitted));
+                                return Some(Handover::Admin(conn, NodeId(peer), admitted));
                             }
                             conn.close(0u32.into(), b"admin disabled");
                             return None;
+                        }
+                        #[cfg(feature = "push")]
+                        if is_push {
+                            return Some(Handover::Push(conn, NodeId(peer), admitted));
                         }
                         let _ = tx.send(Event::Transport(NetEvent::Quic(QuicEvent::Accepted(
                             iface, conn, admitted,
@@ -932,39 +1027,77 @@ fn spawn_accept(
                     }
                     .await
                 };
-                if let Some((conn, peer, admitted)) = admin {
-                    crate::admin::serve_connection(
-                        conn,
-                        peer,
-                        admitted,
-                        move |requester, admitted, req| {
-                            let tx = tx_handover;
-                            async move {
-                                let (rtx, rrx) = oneshot::channel();
-                                if tx
-                                    .send(Event::AdminInvite {
-                                        requester,
-                                        admitted,
-                                        req,
-                                        reply: rtx,
+                match handover {
+                    Some(Handover::Admin(conn, peer, admitted)) => {
+                        crate::admin::serve_connection(
+                            conn,
+                            peer,
+                            admitted,
+                            move |requester, admitted, req| {
+                                let tx = tx_handover;
+                                async move {
+                                    let (rtx, rrx) = oneshot::channel();
+                                    if tx
+                                        .send(Event::AdminInvite {
+                                            requester,
+                                            admitted,
+                                            req,
+                                            reply: rtx,
+                                        })
+                                        .is_err()
+                                    {
+                                        return crate::admin::AdminReply::err(
+                                            crate::admin::AdminErrorCode::NoEnrollListener,
+                                            "node stopped",
+                                        );
+                                    }
+                                    rrx.await.unwrap_or_else(|_| {
+                                        crate::admin::AdminReply::err(
+                                            crate::admin::AdminErrorCode::NoEnrollListener,
+                                            "node stopped",
+                                        )
                                     })
-                                    .is_err()
-                                {
-                                    return crate::admin::AdminReply::err(
-                                        crate::admin::AdminErrorCode::NoEnrollListener,
-                                        "node stopped",
-                                    );
                                 }
-                                rrx.await.unwrap_or_else(|_| {
-                                    crate::admin::AdminReply::err(
-                                        crate::admin::AdminErrorCode::NoEnrollListener,
-                                        "node stopped",
-                                    )
-                                })
-                            }
-                        },
-                    )
-                    .await;
+                            },
+                        )
+                        .await;
+                    }
+                    #[cfg(feature = "push")]
+                    Some(Handover::Push(conn, peer, admitted)) => {
+                        crate::push::serve_connection(
+                            conn,
+                            peer,
+                            admitted,
+                            move |requester, admitted, req| {
+                                let tx = tx_handover;
+                                async move {
+                                    let (rtx, rrx) = oneshot::channel();
+                                    if tx
+                                        .send(Event::PushReq {
+                                            requester,
+                                            admitted,
+                                            req,
+                                            reply: rtx,
+                                        })
+                                        .is_err()
+                                    {
+                                        return crate::push::PushReply::err(
+                                            crate::push::PushErrorCode::Disabled,
+                                            "node stopped",
+                                        );
+                                    }
+                                    rrx.await.unwrap_or_else(|_| {
+                                        crate::push::PushReply::err(
+                                            crate::push::PushErrorCode::Disabled,
+                                            "node stopped",
+                                        )
+                                    })
+                                }
+                            },
+                        )
+                        .await;
+                    }
+                    None => {}
                 }
             });
         }
@@ -1381,7 +1514,7 @@ impl BlobDialer {
         &self,
         mailbox: NodeId,
         host: &Host,
-    ) -> Result<quinn::Connection> {
+    ) -> Result<(quinn::Connection, quic::Admitted)> {
         let net = self
             .network
             .read()
@@ -1389,8 +1522,12 @@ impl BlobDialer {
             .clone()
             .ok_or_else(|| anyhow!("this node belongs to no network"))?;
         let revoked = self.revoked.read().expect("revoked lock").clone();
+        anyhow::ensure!(
+            !revoked.contains(&mailbox),
+            "mailbox {mailbox:?} is revoked from the network"
+        );
         let (ep, tls, net_ref, rev_ref) = (&self.endpoint, &self.tls, &net, &revoked);
-        let (conn, _) = connect_any(
+        connect_any(
             ep,
             host,
             |dial_ep, at| async move {
@@ -1403,10 +1540,16 @@ impl BlobDialer {
                     anyhow!("connecting to {at} timed out after {BLOB_CONNECT_TIMEOUT:?}")
                 })?
             },
-            |_| false,
+            quic::is_post_tls_refusal,
         )
-        .await?;
-        Ok(conn)
+        .await
+    }
+
+    /// Whether any key in `chain` is currently in this node's network
+    /// revocation set.
+    pub(in crate::daemon) fn is_chain_revoked(&self, chain: &[NodeId]) -> bool {
+        let revoked = self.revoked.read().expect("revoked lock");
+        chain.iter().any(|id| revoked.contains(id))
     }
 }
 
@@ -1488,6 +1631,84 @@ impl AdminDialer {
             .await;
             let resp = match result {
                 Ok(token) => Response::Token(token),
+                Err(e) => Response::Err(format!("{e:#}")),
+            };
+            let _ = reply.send(resp);
+        });
+    }
+}
+
+/// End-to-end budget for a single `msg-push/1` RPC (DNS + all host attempts +
+/// stream-0 admission + request/reply).
+#[cfg(feature = "push")]
+const PUSH_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Outbound `msg-push/1` dialer on the primary QUIC interface.
+#[cfg(feature = "push")]
+#[derive(Clone)]
+pub(in crate::daemon) struct PushDialer {
+    endpoint: Endpoints,
+    tls: Arc<tls::Identity>,
+    network: SharedNetwork,
+    revoked: SharedRevoked,
+}
+
+#[cfg(feature = "push")]
+impl PushDialer {
+    /// Send a `msg-push/1` request (`Register` or `Unregister`) to `peer` at
+    /// the first reachable host in `hosts`, answering `reply` off the event loop.
+    pub(in crate::daemon) fn send(
+        &self,
+        peer: NodeId,
+        hosts: Vec<Host>,
+        req: crate::push::PushReq,
+        reply: oneshot::Sender<Response>,
+    ) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let result: Result<()> = tokio::time::timeout(PUSH_RPC_TIMEOUT, async {
+                let net = this
+                    .network
+                    .read()
+                    .expect("network lock")
+                    .clone()
+                    .ok_or_else(|| anyhow!("this node belongs to no network"))?;
+                let revoked = this.revoked.read().expect("revoked lock").clone();
+                let mut last_err = anyhow!("no reachable address for push server");
+                for host in &hosts {
+                    let conn_res = connect_any(
+                        &this.endpoint,
+                        host,
+                        |dial_ep, at| {
+                            let tls = &this.tls;
+                            let net_ref = &net;
+                            let rev_ref = &revoked;
+                            async move {
+                                quic::connect_push(dial_ep, tls, at, peer.0, net_ref, rev_ref).await
+                            }
+                        },
+                        quic::is_post_tls_refusal,
+                    )
+                    .await;
+                    match conn_res {
+                        Ok((conn, _)) => {
+                            return crate::push::send_request(&conn, &req).await;
+                        }
+                        Err(e) => {
+                            let refused = quic::is_post_tls_refusal(&e);
+                            last_err = e;
+                            if refused {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(last_err)
+            })
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("push request timed out after {PUSH_RPC_TIMEOUT:?}")));
+            let resp = match result {
+                Ok(()) => Response::Ok,
                 Err(e) => Response::Err(format!("{e:#}")),
             };
             let _ = reply.send(resp);
@@ -1586,7 +1807,7 @@ const MAX_ATTEMPTS: usize = 4096;
 /// Aggregate admission cap across all IPv6 link-local (`fe80::/10`) addresses
 /// so distinct LAN peers keep per-address fairness while rotating link-local
 /// addresses cannot bypass rate limiting or grow the map unboundedly.
-const LINK_LOCAL_ADMIT_PER_MIN: f64 = 60.0;
+const LINK_LOCAL_ADMIT_PER_MIN: f64 = 240.0;
 
 struct LimiterState {
     attempts: std::collections::HashMap<IpAddr, (f64, Time)>,
@@ -2221,5 +2442,21 @@ mod tests {
             }
         }
         assert_eq!(lim_ll.state.lock().unwrap().attempts.len(), cap);
+
+        // 4. Shared NAT IPv4 source allows a burst of ADMIT_PER_MIN (120)
+        //    connections and refuses the 121st in the same instant.
+        let lim_nat = Limiter::new("test");
+        let nat_v4: IpAddr = "203.0.113.10".parse().unwrap();
+        assert_eq!(ADMIT_PER_MIN, 120.0);
+        for i in 0..120 {
+            assert!(
+                lim_nat.allow_ip(nat_v4, t0),
+                "NAT attempt {i} within 120/min cap"
+            );
+        }
+        assert!(
+            !lim_nat.allow_ip(nat_v4, t0),
+            "121st instant NAT attempt must be refused"
+        );
     }
 }

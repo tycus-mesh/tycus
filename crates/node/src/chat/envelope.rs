@@ -751,21 +751,28 @@ pub const ATTACHMENT: u8 = 4;
 pub const GROUP_META: u8 = 5;
 pub const MIGRATED: u8 = 6;
 pub const GROUP_MAILBOXES: u8 = 7;
+pub const REACTION: u8 = 8;
 /// Maximum UTF-8 byte length of a device display name (spec/mls.md §4).
 pub const MAX_NAME_BYTES: usize = 32;
 /// `Plain::GroupMeta` format version 1 (spec/mls.md §4).
 pub const GROUP_META_FORMAT_V1: u8 = 0x01;
 /// `Plain::GroupMailboxes` format version 1 (spec/mls.md §4).
 pub const GROUP_MAILBOXES_FORMAT_V1: u8 = 0x01;
+/// `Plain::Reaction` format version 1 (spec/mls.md §4).
+pub const REACTION_FORMAT_V1: u8 = 0x01;
 /// Maximum UTF-8 byte length of a shared group name (spec/mls.md §4).
 pub const MAX_GROUP_NAME_BYTES: usize = 64;
 /// Maximum UTF-8 byte length of an emoji group avatar (spec/mls.md §4).
 pub const MAX_AVATAR_EMOJI_BYTES: usize = 32;
+/// Maximum UTF-8 byte length of a reaction emoji (spec/mls.md §4).
+pub const MAX_REACTION_EMOJI_BYTES: usize = 32;
 const AVATAR_NONE: u8 = 0;
 const AVATAR_EMOJI: u8 = 1;
 const AVATAR_ICON: u8 = 2;
-/// `Plain::Attachment` descriptor format version 1 (spec/media.md §3).
+/// `Plain::Attachment` descriptor format version 1: legacy unpadded blobs (spec/media.md §3).
 pub const ATTACHMENT_FORMAT_V1: u8 = 0x01;
+/// `Plain::Attachment` descriptor format version 2: bucket-padded blobs (spec/media.md §3).
+pub const ATTACHMENT_FORMAT_V2: u8 = 0x02;
 /// Maximum ASCII byte length of a MIME type in `AttachmentDescriptor`.
 pub const MAX_MIME_LEN: usize = 64;
 /// Maximum byte length of an inline preview (ThumbHash or waveform peaks).
@@ -776,6 +783,23 @@ const BLOB_CHUNK_PLAIN_LEN: u64 = 65_536;
 const BLOB_TAG_LEN: u64 = 16;
 const MIN_BLOB_CIPHER_LEN: u32 = 17;
 const MAX_BLOB_CIPHER_LEN: u32 = 33_554_432;
+const BLOB_MIN_PADDED_PLAIN_LEN: u32 = 16_384;
+const BLOB_MAX_PLAIN_LEN: u32 = 33_546_240;
+
+const fn blob_padded_plaintext_size(plaintext_size: u32) -> Option<u32> {
+    if plaintext_size == 0 || plaintext_size > BLOB_MAX_PLAIN_LEN {
+        return None;
+    }
+    if plaintext_size <= BLOB_MIN_PADDED_PLAIN_LEN {
+        return Some(BLOB_MIN_PADDED_PLAIN_LEN);
+    }
+    let bucket = plaintext_size.next_power_of_two();
+    if bucket > BLOB_MAX_PLAIN_LEN {
+        Some(BLOB_MAX_PLAIN_LEN)
+    } else {
+        Some(bucket)
+    }
+}
 
 /// Media category in `Plain::Attachment` (spec/media.md §3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -797,10 +821,11 @@ impl MediaKind {
     }
 }
 
-/// Format-`0x01` attachment descriptor carried in `Plain::Attachment`
-/// (spec/media.md §3).
+/// Attachment descriptor carried in `Plain::Attachment` (spec/media.md §3).
+/// Supports format `0x01` (legacy unpadded) and format `0x02` (bucket-padded).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttachmentDescriptor {
+    pub format: u8,
     pub media_kind: MediaKind,
     pub mime: String,
     pub blob_id: [u8; 32],
@@ -818,6 +843,11 @@ impl AttachmentDescriptor {
     /// Validate all field constraints and the §2 chunked-AEAD length invariant
     /// (spec/media.md §2, §3).
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            matches!(self.format, ATTACHMENT_FORMAT_V1 | ATTACHMENT_FORMAT_V2),
+            "unsupported attachment format 0x{:02x}",
+            self.format
+        );
         ensure!(
             (1..=MAX_MIME_LEN).contains(&self.mime.len()),
             "attachment mime length must be 1..={MAX_MIME_LEN}"
@@ -837,13 +867,27 @@ impl AttachmentDescriptor {
             "attachment ciphertext_size {} outside {MIN_BLOB_CIPHER_LEN}..={MAX_BLOB_CIPHER_LEN}",
             self.ciphertext_size
         );
-        let chunks = u64::from(self.plaintext_size).div_ceil(BLOB_CHUNK_PLAIN_LEN);
-        let expected_cipher = u64::from(self.plaintext_size) + BLOB_TAG_LEN * chunks;
+        let stream_plain = match self.format {
+            ATTACHMENT_FORMAT_V1 => u64::from(self.plaintext_size),
+            ATTACHMENT_FORMAT_V2 => {
+                let padded = blob_padded_plaintext_size(self.plaintext_size).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "attachment plaintext_size {} exceeds maximum padded size",
+                        self.plaintext_size
+                    )
+                })?;
+                u64::from(padded)
+            }
+            _ => unreachable!("checked above"),
+        };
+        let chunks = stream_plain.div_ceil(BLOB_CHUNK_PLAIN_LEN);
+        let expected_cipher = stream_plain + BLOB_TAG_LEN * chunks;
         ensure!(
             u64::from(self.ciphertext_size) == expected_cipher,
-            "attachment ciphertext_size {} does not match expected {} for plaintext_size {}",
+            "attachment ciphertext_size {} does not match expected {} for format 0x{:02x} plaintext_size {}",
             self.ciphertext_size,
             expected_cipher,
+            self.format,
             self.plaintext_size
         );
         ensure!(
@@ -859,7 +903,7 @@ impl AttachmentDescriptor {
         Ok(())
     }
 
-    /// Encode this descriptor in format `0x01` (spec/media.md §3).
+    /// Encode this descriptor using its format byte (`0x01` or `0x02`; spec/media.md §3).
     /// Callers should call [`Self::validate`] first.
     pub fn encode_body(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
@@ -878,7 +922,7 @@ impl AttachmentDescriptor {
                 + 2
                 + self.caption.len(),
         );
-        out.push(ATTACHMENT_FORMAT_V1);
+        out.push(self.format);
         out.push(self.media_kind as u8);
         out.push(self.mime.len() as u8);
         out.extend_from_slice(self.mime.as_bytes());
@@ -898,12 +942,12 @@ impl AttachmentDescriptor {
 
     /// Decode a `Plain::Attachment` body. Returns `Ok(None)` for an unknown
     /// format byte (forward compatibility, spec/media.md §3), and `Err` for
-    /// empty or malformed format-`0x01` bodies.
+    /// empty or malformed format-`0x01` / format-`0x02` bodies.
     pub fn decode_body(body: &[u8]) -> Result<Option<Self>> {
         let Some(&format) = body.first() else {
             bail!("empty attachment body");
         };
-        if format != ATTACHMENT_FORMAT_V1 {
+        if !matches!(format, ATTACHMENT_FORMAT_V1 | ATTACHMENT_FORMAT_V2) {
             return Ok(None);
         }
         let mut r = Reader(&body[1..]);
@@ -923,6 +967,7 @@ impl AttachmentDescriptor {
         let caption = String::from_utf8(r.take(caption_len)?.to_vec())?;
         ensure!(r.0.is_empty(), "trailing bytes in attachment descriptor");
         let desc = Self {
+            format,
             media_kind,
             mime,
             blob_id,
@@ -1173,6 +1218,81 @@ impl GroupMailboxes {
     }
 }
 
+/// Validate a reaction emoji string (empty removes the reaction; non-empty must
+/// be `1..=MAX_REACTION_EMOJI_BYTES` UTF-8 bytes without control or whitespace
+/// characters, spec/mls.md §4).
+pub fn validate_reaction_emoji(emoji: &str) -> Result<()> {
+    if emoji.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        emoji.len() <= MAX_REACTION_EMOJI_BYTES,
+        "reaction emoji must be at most {MAX_REACTION_EMOJI_BYTES} bytes"
+    );
+    ensure!(
+        !emoji.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "reaction emoji must not contain control or whitespace characters"
+    );
+    Ok(())
+}
+
+/// Format-`0x01` emoji reaction payload carried in `Plain::Reaction`
+/// (spec/mls.md §4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReactionPayload {
+    pub target_src: NodeId,
+    pub target_msg_id: [u8; 8],
+    pub version: u32,
+    /// Empty string removes the sender's reaction on `(target_src, target_msg_id)`.
+    pub emoji: String,
+}
+
+impl ReactionPayload {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.version >= 1, "reaction version must be >= 1");
+        validate_reaction_emoji(&self.emoji)?;
+        Ok(())
+    }
+
+    pub fn encode_body(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 16 + 8 + 4 + 1 + self.emoji.len());
+        out.push(REACTION_FORMAT_V1);
+        out.extend_from_slice(&self.target_src.0);
+        out.extend_from_slice(&self.target_msg_id);
+        out.extend_from_slice(&self.version.to_be_bytes());
+        out.push(self.emoji.len() as u8);
+        out.extend_from_slice(self.emoji.as_bytes());
+        out
+    }
+
+    /// Decode a `Plain::Reaction` body. Returns `Ok(None)` for an unknown
+    /// format byte (forward compatibility, spec/mls.md §4), and `Err` for
+    /// empty or malformed format-`0x01` bodies.
+    pub fn decode_body(body: &[u8]) -> Result<Option<Self>> {
+        let Some(&format) = body.first() else {
+            bail!("empty reaction body");
+        };
+        if format != REACTION_FORMAT_V1 {
+            return Ok(None);
+        }
+        let mut r = Reader(&body[1..]);
+        let target_src = NodeId(r.take(16)?.try_into()?);
+        let target_msg_id: [u8; 8] = r.take(8)?.try_into()?;
+        let version = u32::from_be_bytes(r.take(4)?.try_into()?);
+        let emoji_len = r.take(1)?[0] as usize;
+        let emoji = String::from_utf8(r.take(emoji_len)?.to_vec())?;
+        ensure!(r.0.is_empty(), "trailing bytes in reaction");
+        let payload = Self {
+            target_src,
+            target_msg_id,
+            version,
+            emoji,
+        };
+        payload.validate()?;
+        Ok(Some(payload))
+    }
+}
+
 /// The plaintext of an `App` message (spec/mls.md §4, spec/media.md §3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Plain {
@@ -1209,6 +1329,10 @@ pub enum Plain {
         id: [u8; 8],
         mailboxes: Box<GroupMailboxes>,
     },
+    Reaction {
+        id: [u8; 8],
+        reaction: Box<ReactionPayload>,
+    },
 }
 
 impl Plain {
@@ -1243,17 +1367,20 @@ impl Plain {
             Plain::GroupMailboxes { id, mailboxes } => {
                 [&[GROUP_MAILBOXES][..], id, &mailboxes.encode_body()].concat()
             }
+            Plain::Reaction { id, reaction } => {
+                [&[REACTION][..], id, &reaction.encode_body()].concat()
+            }
         }
     }
 
     /// `None` for a type spec/mls.md §4 doesn't define (or an `Attachment`,
-    /// `GroupMeta`, `Migrated`, or `GroupMailboxes` with an unknown format
-    /// byte): it is ignored.
+    /// `GroupMeta`, `Migrated`, `GroupMailboxes`, or `Reaction` with an
+    /// unknown format byte): it is ignored.
     pub fn decode(b: &[u8]) -> Result<Option<Self>> {
         let Some(&kind) = b.first() else {
             bail!("empty plaintext");
         };
-        if !(TEXT..=GROUP_MAILBOXES).contains(&kind) {
+        if !(TEXT..=REACTION).contains(&kind) {
             return Ok(None);
         }
         ensure!(b.len() >= 9, "short plaintext");
@@ -1323,6 +1450,13 @@ impl Plain {
                 Some(mailboxes) => Plain::GroupMailboxes {
                     id,
                     mailboxes: Box::new(mailboxes),
+                },
+                None => return Ok(None),
+            },
+            REACTION => match ReactionPayload::decode_body(body)? {
+                Some(reaction) => Plain::Reaction {
+                    id,
+                    reaction: Box::new(reaction),
                 },
                 None => return Ok(None),
             },
@@ -1623,7 +1757,7 @@ mod tests {
         );
         assert!(Plain::decode(&[TEXT, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF]).is_err());
         // Other types are ignored, whatever follows.
-        assert_eq!(Plain::decode(&[8, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap(), None);
+        assert_eq!(Plain::decode(&[9, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap(), None);
         assert_eq!(Plain::decode(&[0xFF]).unwrap(), None);
     }
 
@@ -1855,9 +1989,33 @@ mod tests {
             );
             assert_eq!(MIN_BLOB_CIPHER_LEN, crate::blob::MIN_CIPHER_LEN);
             assert_eq!(MAX_BLOB_CIPHER_LEN, crate::blob::MAX_CIPHER_LEN);
+            assert_eq!(BLOB_MIN_PADDED_PLAIN_LEN, crate::blob::MIN_PADDED_PLAIN_LEN);
+            assert_eq!(BLOB_MAX_PLAIN_LEN, crate::blob::MAX_PLAIN_LEN);
+            assert_eq!(ATTACHMENT_FORMAT_V1, crate::blob::BLOB_FORMAT_V1);
+            assert_eq!(ATTACHMENT_FORMAT_V2, crate::blob::BLOB_FORMAT_V2);
+            for n in [
+                0,
+                1,
+                16_384,
+                16_385,
+                65_536,
+                65_537,
+                16 * 1024 * 1024,
+                16 * 1024 * 1024 + 1,
+                BLOB_MAX_PLAIN_LEN,
+                BLOB_MAX_PLAIN_LEN + 1,
+            ] {
+                assert_eq!(
+                    blob_padded_plaintext_size(n),
+                    crate::blob::padded_plaintext_size(n),
+                    "bucket mismatch for n={n}"
+                );
+            }
         }
 
-        let desc = AttachmentDescriptor {
+        // Legacy format 0x01 (unpadded) roundtrip and validation.
+        let desc_v1 = AttachmentDescriptor {
+            format: ATTACHMENT_FORMAT_V1,
             media_kind: MediaKind::Photo,
             mime: "image/webp".into(),
             blob_id: [0x11; 32],
@@ -1870,6 +2028,23 @@ mod tests {
             preview: vec![0xAA; 28],
             caption: "sunset 🌅".into(),
         };
+        desc_v1.validate().unwrap();
+        let plain_v1 = Plain::Attachment {
+            id: [1, 2, 3, 4, 5, 6, 7, 8],
+            attachment: Box::new(desc_v1.clone()),
+        };
+        let encoded_v1 = plain_v1.encode();
+        assert_eq!(encoded_v1[0], ATTACHMENT);
+        assert_eq!(&encoded_v1[1..9], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(encoded_v1[9], ATTACHMENT_FORMAT_V1);
+        assert_eq!(Plain::decode(&encoded_v1).unwrap(), Some(plain_v1));
+
+        // Format 0x02 (bucket-padded): 131,073 B pads to 262,144 B (4 chunks of 64 KiB).
+        let desc = AttachmentDescriptor {
+            format: ATTACHMENT_FORMAT_V2,
+            ciphertext_size: 262_144 + 4 * 16,
+            ..desc_v1.clone()
+        };
         desc.validate().unwrap();
         let plain = Plain::Attachment {
             id: [1, 2, 3, 4, 5, 6, 7, 8],
@@ -1878,15 +2053,25 @@ mod tests {
         let encoded = plain.encode();
         assert_eq!(encoded[0], ATTACHMENT);
         assert_eq!(&encoded[1..9], &[1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(encoded[9], ATTACHMENT_FORMAT_V1);
+        assert_eq!(encoded[9], ATTACHMENT_FORMAT_V2);
         assert_eq!(Plain::decode(&encoded).unwrap(), Some(plain));
 
-        // Unknown format byte is ignored for forward compatibility (spec/media.md §3).
-        let mut future = vec![ATTACHMENT];
-        future.extend_from_slice(&[9; 8]);
-        future.push(0x02);
-        future.extend_from_slice(b"future fields");
-        assert_eq!(Plain::decode(&future).unwrap(), None);
+        // Unpadded ciphertext_size under format 0x02 is rejected, and padded under 0x01 is rejected.
+        let mut v2_with_v1_size = desc_v1.clone();
+        v2_with_v1_size.format = ATTACHMENT_FORMAT_V2;
+        assert!(v2_with_v1_size.validate().is_err());
+        let mut v1_with_v2_size = desc.clone();
+        v1_with_v2_size.format = ATTACHMENT_FORMAT_V1;
+        assert!(v1_with_v2_size.validate().is_err());
+
+        // Unknown format byte (> 0x02 or 0x00) is ignored for forward compatibility (spec/media.md §3).
+        for unknown_fmt in [0x00u8, 0x03, 0xFF] {
+            let mut future = vec![ATTACHMENT];
+            future.extend_from_slice(&[9; 8]);
+            future.push(unknown_fmt);
+            future.extend_from_slice(b"future fields");
+            assert_eq!(Plain::decode(&future).unwrap(), None);
+        }
 
         // Empty body is malformed.
         assert!(Plain::decode(&[ATTACHMENT, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
@@ -1921,7 +2106,7 @@ mod tests {
         // Size & length-invariant violations.
         let mut zero_plain = desc.clone();
         zero_plain.plaintext_size = 0;
-        zero_plain.ciphertext_size = 17;
+        zero_plain.ciphertext_size = 16_400;
         assert!(zero_plain.validate().is_err());
 
         let mut wrong_cipher = desc.clone();
@@ -2084,7 +2269,7 @@ mod tests {
 
         // Unknown future plain type is ignored cleanly.
         assert_eq!(
-            Plain::decode(&[8, 1, 2, 3, 4, 5, 6, 7, 8, 1]).unwrap(),
+            Plain::decode(&[9, 1, 2, 3, 4, 5, 6, 7, 8, 1]).unwrap(),
             None
         );
 
@@ -2136,6 +2321,89 @@ mod tests {
         crafted.extend_from_slice(&cap.encode());
         crafted.push(0xAB);
         assert!(Envelope::decode_for(&crafted, None).is_err());
+    }
+
+    #[test]
+    fn reaction_roundtrip_and_bounds() {
+        let target_src = NodeId([0xAB; 16]);
+        let target_msg_id = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+
+        // Standard add, multi-codepoint ZWJ emoji (25 bytes), and empty removal.
+        for (version, emoji) in [(1, "👍"), (2, "👨‍👩‍👧‍👦"), (3, "")] {
+            let plain = Plain::Reaction {
+                id: [0x99; 8],
+                reaction: Box::new(ReactionPayload {
+                    target_src,
+                    target_msg_id,
+                    version,
+                    emoji: emoji.into(),
+                }),
+            };
+            let encoded = plain.encode();
+            assert_eq!(Plain::decode(&encoded).unwrap(), Some(plain));
+        }
+
+        // Unknown format byte is ignored for forward compatibility.
+        let mut future = vec![REACTION];
+        future.extend_from_slice(&[5; 8]);
+        future.push(0x02);
+        future.extend_from_slice(b"future");
+        assert_eq!(Plain::decode(&future).unwrap(), None);
+
+        // Empty body (no format byte) is refused.
+        assert!(Plain::decode(&[REACTION, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+
+        // Invalid bodies: version == 0, >32 bytes, whitespace, control chars, trailing bytes.
+        let bad_payloads = [
+            ReactionPayload {
+                target_src,
+                target_msg_id,
+                version: 0,
+                emoji: "👍".into(),
+            },
+            ReactionPayload {
+                target_src,
+                target_msg_id,
+                version: 1,
+                emoji: "😀".repeat(9), // 36 bytes > 32
+            },
+            ReactionPayload {
+                target_src,
+                target_msg_id,
+                version: 1,
+                emoji: "👍 🔥".into(),
+            },
+            ReactionPayload {
+                target_src,
+                target_msg_id,
+                version: 1,
+                emoji: "👍\n".into(),
+            },
+        ];
+        for bad in bad_payloads {
+            assert!(bad.validate().is_err());
+            let raw = Plain::Reaction {
+                id: [1; 8],
+                reaction: Box::new(bad),
+            }
+            .encode();
+            assert!(Plain::decode(&raw).is_err());
+        }
+
+        // Trailing bytes and truncated body are refused.
+        let mut trailing = Plain::Reaction {
+            id: [2; 8],
+            reaction: Box::new(ReactionPayload {
+                target_src,
+                target_msg_id,
+                version: 1,
+                emoji: "🔥".into(),
+            }),
+        }
+        .encode();
+        trailing.push(0);
+        assert!(Plain::decode(&trailing).is_err());
+        assert!(Plain::decode(&trailing[..trailing.len() - 3]).is_err());
     }
 
     #[test]

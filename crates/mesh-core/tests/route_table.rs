@@ -64,6 +64,7 @@ fn announce(src: NodeId, seq: u64, n: u64, lifetime_s: u32) -> NetMessage {
             seq,
             addr: None,
             services: Vec::new(),
+            gateway_cred: None,
             metric: 0,
         }
         .encode()
@@ -1036,6 +1037,7 @@ fn resolve_picks_the_nearest_announcer() {
             seq: 1,
             addr: None,
             services: services.iter().map(|s| s.to_string()).collect(),
+            gateway_cred: None,
             metric,
         }
         .encode()

@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -38,6 +40,7 @@ Message other(String id, {int at = 0, String from = 'bob1', String originTag = '
       text: 'text $id',
       atS: noon + at,
       originTag: originTag,
+      reactions: const [],
     );
 
 Message own(
@@ -53,6 +56,7 @@ Message own(
   atS: noon + at,
   delivery: delivery,
   originTag: originTag,
+  reactions: const [],
 );
 
 /// [msgs]' layouts, in order, each from its neighbours; [dividerAt] is the
@@ -131,6 +135,7 @@ void main() {
         text: 'a',
         atS: midnight - 30,
         originTag: 'c1',
+        reactions: const [],
       );
       final after = Message(
         from: 'bob1',
@@ -139,6 +144,7 @@ void main() {
         text: 'b',
         atS: midnight + 30,
         originTag: 'c1',
+        reactions: const [],
       );
       expect(positions([before, after]), [only, only]);
     });
@@ -471,6 +477,8 @@ void main() {
             isAdmin: true,
             hasMailbox: true,
             mailboxes: ['11111111111111111111111111111111'],
+            unconfirmedMailboxes: [],
+            fullRefusedMailboxes: [],
             members: [me, bob, carol, imposter],
             memberInfo: [],
             closed: false,
@@ -593,6 +601,7 @@ void main() {
               snrQdb: 30,
             ),
           ),
+          reactions: const [],
         ),
         Message(
           from: aliceId,
@@ -604,6 +613,7 @@ void main() {
           meta: const MessageMeta(
             mailbox: MailboxDeliveryMeta(mailbox: mailboxId),
           ),
+          reactions: const [],
         ),
         Message(
           from: me,
@@ -614,6 +624,7 @@ void main() {
           delivery: 'stored',
           attempts: 2,
           originTag: 'c1',
+          reactions: const [],
         ),
         Message(
           from: aliceId,
@@ -622,6 +633,7 @@ void main() {
           text: 'legacy msg',
           atS: noon + 30,
           originTag: 'c1',
+          reactions: const [],
         ),
       ])
         ..nameList = const [MemberName(id: aliceId, name: 'Alice')]
@@ -851,5 +863,506 @@ void main() {
         expect(tile, findsNothing, reason: 'should hide for ${hidden.name}');
       }
     });
+
+    testWidgets(
+      'mailbox banners stay hidden on healthy/empty chats and appear when stuck or full-refused',
+      (tester) async {
+        const homeMb = '11111111111111111111111111111111';
+        const relayMb = '22222222222222222222222222222222';
+        final f = FakeFacade()
+          ..meValue = const Me(id: me, name: 'Admin')
+          ..statusValue = const Status(
+            issuer: homeMb,
+            issuerRoute: homeMb,
+            canInvite: true,
+            linksUp: [homeMb],
+            held: [],
+            dropped: [],
+            interfaces: [],
+          )
+          ..peerList = const [Peer(id: homeMb, name: 'home', up: true)]
+          ..convs = [
+            // Healthy chat: confirmed mailbox -> no banner.
+            conv(
+              'c1',
+              'Team',
+              members: const [me, 'bob1'],
+              isAdmin: true,
+              mailboxes: const [homeMb],
+            ),
+          ];
+
+        await tester.pumpWidget(harness(f, const ConversationScreen(id: 'c1')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('mailbox full banner')), findsNothing);
+        expect(find.byKey(const Key('mailbox waiting banner')), findsNothing);
+
+        // Unconfirmed mailbox with no stalled messages -> no banner.
+        f.convs = [
+          conv(
+            'c1',
+            'Team',
+            members: const [me, 'bob1'],
+            isAdmin: true,
+            mailboxes: const [homeMb],
+            unconfirmedMailboxes: const [homeMb],
+          ),
+        ];
+        f.tick();
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('mailbox waiting banner')), findsNothing);
+
+        // Empty (off-grid) chat with stalled send -> no mailbox banner.
+        f.convs = [
+          conv(
+            'c1',
+            'Team',
+            members: const [me, 'bob1'],
+            isAdmin: true,
+            hasMailbox: false,
+            mailboxes: const [],
+            unacked: 1,
+          ),
+        ];
+        f.tick();
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('mailbox waiting banner')), findsNothing);
+
+        // Partial confirmation (only 1 of 2 mailboxes unconfirmed) -> no banner.
+        f.convs = [
+          conv(
+            'c1',
+            'Team',
+            members: const [me, 'bob1'],
+            isAdmin: true,
+            mailboxes: const [homeMb, relayMb],
+            unconfirmedMailboxes: const [relayMb],
+            unacked: 1,
+          ),
+        ];
+        f.tick();
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('mailbox waiting banner')), findsNothing);
+
+        // All listed mailboxes unconfirmed AND outgoing send stalled -> waiting banner shows.
+        f.convs = [
+          conv(
+            'c1',
+            'Team',
+            members: const [me, 'bob1'],
+            isAdmin: true,
+            mailboxes: const [homeMb],
+            unconfirmedMailboxes: const [homeMb],
+            unacked: 1,
+          ),
+        ];
+        f.tick();
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('mailbox waiting banner')), findsOneWidget);
+        expect(
+          find.text('Waiting for mailbox server — retrying automatically'),
+          findsOneWidget,
+        );
+        expect(find.byKey(const Key('mailbox full banner')), findsNothing);
+
+        // Full-refused takes precedence over waiting banner and dismisses cleanly.
+        f.convs = [
+          conv(
+            'c1',
+            'Team',
+            members: const [me, 'bob1'],
+            isAdmin: true,
+            mailboxes: const [relayMb],
+            unconfirmedMailboxes: const [relayMb],
+            fullRefusedMailboxes: const [homeMb],
+            notDelivered: 1,
+          ),
+        ];
+        f.tick();
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('mailbox full banner')), findsOneWidget);
+        expect(
+          find.text('home (home server) mailbox was full and removed'),
+          findsOneWidget,
+        );
+        expect(find.byKey(const Key('mailbox waiting banner')), findsNothing);
+
+        // Dismiss clears full-refused banner; waiting banner remains because relayMb is still unconfirmed + stalled.
+        await tester.tap(find.byKey(const Key('dismiss mailbox full banner')));
+        await tester.pumpAndSettle();
+        expect(f.calls, contains('dismissMailboxFullNotices c1'));
+        expect(find.byKey(const Key('mailbox full banner')), findsNothing);
+        expect(find.byKey(const Key('mailbox waiting banner')), findsOneWidget);
+
+        // Tapping Mailboxes opens GroupMailboxesScreen.
+        await tester.tap(find.byKey(const Key('open mailboxes from banner')));
+        await tester.pumpAndSettle();
+        expect(find.text('Mailboxes'), findsOneWidget);
+      },
+    );
+  });
+
+  group('jumbo emoji messages', () {
+    test('jumbo emoji messages break corner-joining in runs', () {
+      final a = other('a', at: 0);
+      const b = Message(
+        from: 'bob1',
+        mine: false,
+        id: 'b',
+        text: '🔥',
+        atS: 0,
+        originTag: 'c1',
+        reactions: [],
+      );
+      final bAtNoon = Message(
+        from: b.from,
+        mine: b.mine,
+        id: b.id,
+        text: b.text,
+        atS: noon + 10,
+        originTag: b.originTag,
+        reactions: const [],
+      );
+      final c = other('c', at: 20);
+      expect(positions([a, bAtNoon, c]), [only, only, only]);
+
+      // 4 emojis stay normal bubble and join runs normally.
+      final four = Message(
+        from: 'bob1',
+        mine: false,
+        id: 'd',
+        text: '🔥🔥🔥🔥',
+        atS: noon + 10,
+        originTag: 'c1',
+        reactions: const [],
+      );
+      expect(positions([a, four, c]), [first, middle, last]);
+    });
+
+    testWidgets(
+      '1, 2, 3 emoji-only messages step down in size without bubble; >=4 and media captions stay normal',
+      (tester) async {
+        final f = FakeFacade()
+          ..statusValue = joined
+          ..convs = [conv('c1', 'Room', members: const [me, 'bob1'])]
+          ..histories = {
+            'c1': [
+              Message(
+                from: me,
+                mine: true,
+                id: 'e1',
+                text: '🔥',
+                atS: noon,
+                delivery: 'delivered',
+                originTag: 'c1',
+                reactions: const [],
+              ),
+              Message(
+                from: me,
+                mine: true,
+                id: 'e2',
+                text: '🔥👍',
+                atS: noon + 1,
+                delivery: 'delivered',
+                originTag: 'c1',
+                reactions: const [],
+              ),
+              Message(
+                from: me,
+                mine: true,
+                id: 'e3',
+                text: '🔥👍❤️',
+                atS: noon + 2,
+                delivery: 'delivered',
+                originTag: 'c1',
+                reactions: const [],
+              ),
+              Message(
+                from: me,
+                mine: true,
+                id: 'e4',
+                text: '🔥👍❤️😂',
+                atS: noon + 3,
+                delivery: 'delivered',
+                originTag: 'c1',
+                reactions: const [],
+              ),
+              Message(
+                from: 'bob1',
+                mine: false,
+                id: 'cap',
+                text: '🔥',
+                attachment: Attachment(
+                  mediaKind: MediaKind.photo,
+                  mime: 'image/jpeg',
+                  blobId: '11' * 32,
+                  plaintextSize: 1000,
+                  ciphertextSize: 1024,
+                  width: 100,
+                  height: 100,
+                  durationMs: 0,
+                  preview: Uint8List(0),
+                ),
+                atS: noon + 4,
+                originTag: 'c1',
+                reactions: const [],
+              ),
+            ],
+          };
+
+        tester.view.physicalSize = const Size(800, 1400);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+        await tester.pumpWidget(harness(f, const ConversationScreen(id: 'c1')));
+        await tester.pumpAndSettle();
+
+        final t1 = tester.widget<Text>(
+          find.byKey(const ValueKey('jumbo emoji c1/$me/e1')),
+        );
+        final t2 = tester.widget<Text>(
+          find.byKey(const ValueKey('jumbo emoji c1/$me/e2')),
+        );
+        final t3 = tester.widget<Text>(
+          find.byKey(const ValueKey('jumbo emoji c1/$me/e3')),
+        );
+        expect(t1.style?.fontSize, 48.0);
+        expect(t2.style?.fontSize, 36.0);
+        expect(t3.style?.fontSize, 28.0);
+
+        // 1..3 emoji bubbles use transparent Material; 4 emojis use normal bubble.
+        final mat1 = tester.widget<Material>(
+          find
+              .descendant(
+                of: find.byKey(const ValueKey('bubble c1/$me/e1')),
+                matching: find.byType(Material),
+              )
+              .first,
+        );
+        final mat4 = tester.widget<Material>(
+          find
+              .descendant(
+                of: find.byKey(const ValueKey('bubble c1/$me/e4')),
+                matching: find.byType(Material),
+              )
+              .first,
+        );
+        expect(mat1.color, Colors.transparent);
+        expect(mat4.color, isNot(Colors.transparent));
+        expect(
+          find.byKey(const ValueKey('jumbo emoji c1/$me/e4')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('jumbo emoji c1/bob1/cap')),
+          findsNothing,
+        );
+      },
+    );
+  });
+
+  group('message reactions', () {
+    testWidgets(
+      'long-press adds, replaces, removes reaction; + opens picker; pill opens who-reacted sheet',
+      (tester) async {
+        final f = FakeFacade()
+          ..statusValue = joined
+          ..nameList = const [MemberName(id: 'bob1', name: 'Bob')]
+          ..convs = [conv('c1', 'Room', members: const [me, 'bob1'])]
+          ..histories = {
+            'c1': [
+              Message(
+                from: 'bob1',
+                mine: false,
+                id: 'm1',
+                text: 'hello world',
+                atS: noon,
+                originTag: 'c1',
+                reactions: [
+                  Reaction(
+                    from: 'bob1',
+                    mine: false,
+                    emoji: '👍',
+                    atS: noon + 5,
+                  ),
+                ],
+              ),
+            ],
+          };
+
+        await tester.pumpWidget(harness(f, const ConversationScreen(id: 'c1')));
+        await tester.pumpAndSettle();
+
+        // Bob's initial 👍 pill shows without count "1".
+        expect(
+          find.byKey(const ValueKey('reaction pill c1/bob1/m1 👍')),
+          findsOneWidget,
+        );
+
+        // Long-press bubble -> quick reaction bar appears alongside Copy/Message info/Delete.
+        await tester.longPress(find.text('hello world'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('quick reaction bar')), findsOneWidget);
+        expect(find.text('Copy'), findsOneWidget);
+        expect(find.text('Message info'), findsOneWidget);
+
+        // Tap 👍 -> joins Bob's reaction (count becomes 2).
+        await tester.tap(find.byKey(const ValueKey('quick react 👍')));
+        await tester.pumpAndSettle();
+        expect(f.calls.last, 'react c1 bob1 m1 👍');
+        expect(find.text('2'), findsOneWidget);
+
+        // Tap reaction pill -> opens Reactions sheet listing Bob and You ("Tap to remove").
+        await tester.tap(
+          find.byKey(const ValueKey('reaction pill c1/bob1/m1 👍')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('reactions sheet')), findsOneWidget);
+        expect(find.text('Reactions (2)'), findsOneWidget);
+        expect(find.text('Tap to remove'), findsOneWidget);
+
+        // Tap own row in sheet -> removes own reaction.
+        await tester.tap(find.byKey(const ValueKey('reactor $me')));
+        await tester.pumpAndSettle();
+        expect(f.calls.last, 'react c1 bob1 m1 ');
+        expect(find.text('2'), findsNothing);
+
+        // Long-press -> tap "+" -> pick 🚀 from full emoji picker.
+        await tester.longPress(find.text('hello world'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('more reactions')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const Key('emoji search field')),
+          'rocket',
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('pick emoji 🚀')));
+        await tester.pumpAndSettle();
+        expect(f.calls.last, 'react c1 bob1 m1 🚀');
+        expect(
+          find.byKey(const ValueKey('reaction pill c1/bob1/m1 🚀')),
+          findsOneWidget,
+        );
+
+        // Long-press again -> custom 🚀 is surfaced in quick bar; tapping it toggles off.
+        await tester.longPress(find.text('hello world'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('quick react 🚀')));
+        await tester.pumpAndSettle();
+        expect(f.calls.last, 'react c1 bob1 m1 ');
+        expect(
+          find.byKey(const ValueKey('reaction pill c1/bob1/m1 🚀')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'closed conversation hides quick reaction bar and makes reaction sheet read-only',
+      (tester) async {
+        final f = FakeFacade()
+          ..statusValue = joined
+          ..convs = [
+            conv('c1', 'Archived', closed: true, members: const [me, 'bob1']),
+          ]
+          ..histories = {
+            'c1': [
+              Message(
+                from: 'bob1',
+                mine: false,
+                id: 'm1',
+                text: 'old msg',
+                atS: noon,
+                originTag: 'c1',
+                reactions: [
+                  Reaction(from: me, mine: true, emoji: '❤️', atS: noon + 1),
+                ],
+              ),
+            ],
+          };
+
+        await tester.pumpWidget(harness(f, const ConversationScreen(id: 'c1')));
+        await tester.pumpAndSettle();
+
+        // Long-press shows Copy/Message info/Delete, NOT quick reaction bar.
+        await tester.longPress(find.text('old msg'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('quick reaction bar')), findsNothing);
+        expect(find.text('Message info'), findsOneWidget);
+        Navigator.of(tester.element(find.text('Message info'))).pop();
+        await tester.pumpAndSettle();
+
+        // Tapping pill still opens Reactions sheet read-only (no "Tap to remove").
+        await tester.tap(
+          find.byKey(const ValueKey('reaction pill c1/bob1/m1 ❤️')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('reactions sheet')), findsOneWidget);
+        expect(find.text('Tap to remove'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'crafted 32-byte non-emoji reaction string and 2.5x text scale do not overflow',
+      (tester) async {
+        const crafted = 'WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW';
+        final f = FakeFacade()
+          ..statusValue = joined
+          ..nameList = const [MemberName(id: 'bob1', name: 'Bob')]
+          ..convs = [conv('c1', 'Room', members: const [me, 'bob1'])]
+          ..histories = {
+            'c1': [
+              Message(
+                from: 'bob1',
+                mine: false,
+                id: 'm1',
+                text: 'hello',
+                atS: noon,
+                originTag: 'c1',
+                reactions: [
+                  Reaction(
+                    from: me,
+                    mine: true,
+                    emoji: crafted,
+                    atS: noon + 1,
+                  ),
+                ],
+              ),
+            ],
+          };
+
+        await tester.pumpWidget(
+          MediaQuery(
+            data: const MediaQueryData(
+              size: Size(360, 700),
+              textScaler: TextScaler.linear(2.5),
+            ),
+            child: harness(f, const ConversationScreen(id: 'c1')),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        // Open quick-reaction bar containing crafted own reaction at 2.5x scale.
+        await tester.longPress(find.text('hello'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('quick reaction bar')), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        Navigator.of(tester.element(find.text('Message info'))).pop();
+        await tester.pumpAndSettle();
+
+        // Open Reactions sheet: reactor name remains visible with non-zero width.
+        await tester.tap(
+          find.byKey(const ValueKey('reaction pill c1/bob1/m1 $crafted')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('reactions sheet')), findsOneWidget);
+        expect(tester.getSize(find.text('You')).width, greaterThan(20));
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 }

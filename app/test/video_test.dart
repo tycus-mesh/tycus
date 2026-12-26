@@ -282,6 +282,7 @@ void main() {
                 attachment: _videoAttachment(blobId: blobId),
                 atS: 1700000000,
                 originTag: 'c1',
+                reactions: const [],
               ),
             ],
           };
@@ -349,6 +350,7 @@ void main() {
                 attachment: _videoAttachment(blobId: blobId),
                 atS: 1700000000,
                 originTag: 'c1',
+                reactions: const [],
               ),
             ],
           };

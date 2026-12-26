@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["chat", "serial", "blobs", "backup"]
+default = ["chat", "serial", "blobs", "backup", "push"]
 # LoRa interfaces on an RNode at a serial path. Without it (a phone app,
 # which supplies its radio as a byte stream: `lora app`), the node links no
 # serial port library, and a lora line naming a serial path is refused.
@@ -20,6 +20,9 @@ blobs = ["dep:chacha20poly1305"]
 # Encrypted identity backup and restore (spec/backup.md).
 # Small-flash OpenWrt relay routers build without it (`--no-default-features --features serial`).
 backup = ["dep:argon2", "dep:chacha20poly1305", "dep:bzip2", "dep:rustix", "dep:tempfile"]
+# Wake-up push notification relay dispatch and `msg-push/1` QUIC protocol.
+# Small-flash OpenWrt relay routers build without it (`--no-default-features --features serial`).
+push = ["dep:tokio-rustls", "dep:webpki-roots"]
 # Local vault and encryption at rest (spec/vault.md): SQLCipher for `node.db`
 # and `chat.db`, Argon2id + HKDF + ChaCha20-Poly1305 for `vault.meta`,
 # `node.key`, and `media_cache/`. Excluded from OpenWrt builds (`default`
@@ -59,6 +62,8 @@ minicbor.workspace = true
 rand.workspace = true
 quinn.workspace = true
 rustls.workspace = true
+tokio-rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 tokio.workspace = true
 rusqlite.workspace = true
 openmls = { workspace = true, optional = true }
@@ -108,3 +113,7 @@ required-features = ["backup", "chat"]
 [[test]]
 name = "r21_vault"
 required-features = ["at-rest", "backup", "chat"]
+
+[[test]]
+name = "r22_push"
+required-features = ["push"]

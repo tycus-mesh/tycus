@@ -370,6 +370,7 @@ void main() {
               text: 'Restored pre-backup history',
               atS: 1700000000,
               originTag: 'c1',
+              reactions: [],
             ),
           ],
         };

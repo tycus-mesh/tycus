@@ -30,7 +30,7 @@ pub const BLOB_KEEP_ALIVE: Duration = Duration::from_secs(5);
 #[cfg(feature = "blobs")]
 pub const BLOB_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(feature = "blobs")]
-pub const BLOB_MAX_STREAMS: u32 = 8;
+pub const BLOB_MAX_STREAMS: u32 = 16;
 #[cfg(feature = "blobs")]
 const BLOB_STREAM_WINDOW: u32 = 1 << 20;
 #[cfg(feature = "blobs")]
@@ -257,20 +257,27 @@ pub fn client_endpoint_v4() -> Result<quinn::Endpoint> {
 }
 
 /// Main port endpoint, optionally advertising `msg-blob/1` (`blobs`,
-/// spec/media.md §4) and/or `msg-admin/1` (`admin`, spec/enroll.md §7)
-/// alongside `msg-node/1`.
+/// spec/media.md §4), `msg-admin/1` (`admin`, spec/enroll.md §7), and/or
+/// `msg-push/1` (`push`) alongside `msg-node/1`.
 pub fn endpoint_with(
     id: &tls::Identity,
     listen: SocketAddr,
     blobs: bool,
     admin: bool,
+    push: bool,
 ) -> Result<quinn::Endpoint> {
     #[cfg(not(feature = "blobs"))]
     let blobs = {
         let _ = blobs;
         false
     };
-    let crypto = QuicServerConfig::try_from(tls::server_config_with_alpns(id, blobs, admin)?)?;
+    #[cfg(not(feature = "push"))]
+    let push = {
+        let _ = push;
+        false
+    };
+    let crypto =
+        QuicServerConfig::try_from(tls::server_config_with_alpns(id, blobs, admin, push)?)?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     #[cfg(feature = "blobs")]
     let transport = if blobs {
@@ -292,7 +299,7 @@ pub fn endpoint_with_blobs(
     listen: SocketAddr,
     blobs: bool,
 ) -> Result<quinn::Endpoint> {
-    endpoint_with(id, listen, blobs, false)
+    endpoint_with(id, listen, blobs, false, false)
 }
 
 /// The ALPN protocol negotiated on `conn`, if any.
@@ -400,6 +407,23 @@ pub async fn connect_admin(
     revoked: &BTreeSet<NodeId>,
 ) -> Result<(quinn::Connection, Admitted)> {
     let crypto = QuicClientConfig::try_from(tls::admin_client_config(id, expected)?)?;
+    let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
+    cfg.transport_config(admin_client_transport()?);
+    connect_with_config(ep, cfg, addr, net, revoked).await
+}
+
+/// Connect to a home server over `msg-push/1`, pinning `expected`'s `NodeId`
+/// and running the same stream-0 network credential exchange as [`connect`].
+#[cfg(feature = "push")]
+pub async fn connect_push(
+    ep: &quinn::Endpoint,
+    id: &tls::Identity,
+    addr: SocketAddr,
+    expected: NodeIdBytes,
+    net: &Network,
+    revoked: &BTreeSet<NodeId>,
+) -> Result<(quinn::Connection, Admitted)> {
+    let crypto = QuicClientConfig::try_from(tls::push_client_config(id, expected)?)?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
     cfg.transport_config(admin_client_transport()?);
     connect_with_config(ep, cfg, addr, net, revoked).await

@@ -149,15 +149,22 @@ impl Sched {
     }
 }
 
-/// The scheduler's configuration from the node's: the one every driver
-/// uses ([`ls::Config::for_node`]), with the per-peer control cap the
-/// node's configuration may set (by default the same).
+/// Per-neighbor in-flight attempt cap for stream (QUIC) links in the daemon
+/// scheduler, well within [`crate::quic::MAX_STREAMS`] (32). Datagram (radio)
+/// interfaces still dispatch at most one transfer at a time via
+/// `poll_one_with_peers` while the interface is free.
+const STREAM_CONCURRENCY: usize = 8;
+
+/// The scheduler's configuration from the node's: based on
+/// [`ls::Config::for_node`], with [`STREAM_CONCURRENCY`] for pipelined QUIC
+/// streams and the per-peer control cap the node's configuration may set.
 pub(super) fn sched_config(cfg: &NodeConfig) -> Result<ls::Config> {
     let keep_done = cfg
         .keep_done_s
         .checked_mul(SEC)
         .ok_or_else(|| anyhow!("keep_done too large"))?;
     Ok(ls::Config {
+        concurrency: STREAM_CONCURRENCY,
         max_control_groups: cfg.max_control_rows,
         ..ls::Config::for_node(&cfg.core, cfg.max_outbox_bytes, keep_done)
     })
@@ -604,10 +611,10 @@ pub(super) enum Sorted {
 /// `served`); unicast by its first byte. Mailbox messages (0x10–0x1F) are
 /// the node's own: `Join` and `Pull` go to the mailbox if it is switched
 /// on (`served` is `Some`), `Batch` and `Refused` to the member side;
-/// `Stored` and `Refused` for full go to the application subscribed to
-/// the group they name if they came from one of that group's mailboxes;
-/// the rest are dropped. Anything else goes to the configured unicast
-/// `receiver`, and is dropped with none configured.
+/// `Stored`, `JoinRefused` / `Refused` for full, and `JoinAck` go to the
+/// application subscribed to the group they name if they came from one of
+/// that group's mailboxes; the rest are dropped. Anything else goes to the
+/// configured unicast `receiver`, and is dropped with none configured.
 pub(super) fn sort(
     dest: Dest,
     src: NodeId,
@@ -640,6 +647,12 @@ pub(super) fn sort(
                 && u32::from_be_bytes(payload[17..21].try_into().expect("4 bytes")) >= 1 =>
         {
             Some(("full_not_from_mailbox", "full_unknown_group"))
+        }
+        Some(&mailbox::JOIN_ACK)
+            if payload.len() == mailbox::JOIN_ACK_LEN
+                && u32::from_be_bytes(payload[17..21].try_into().expect("4 bytes")) >= 1 =>
+        {
+            Some(("join_ack_not_from_mailbox", "join_ack_unknown_group"))
         }
         _ => None,
     };
@@ -711,6 +724,12 @@ pub(super) struct Effects {
     pub writes: Vec<Write>,
     /// The mailbox's work in the step.
     pub mailbox: mailbox::Found,
+    /// Newly logged mailbox group messages `(tag, src)` for push wake-up.
+    #[cfg(feature = "push")]
+    pub push_group_logged: Vec<(GroupTag, NodeId)>,
+    /// Unicast destinations queued in this step for push wake-up.
+    #[cfg(feature = "push")]
+    pub push_unicast: Vec<NodeId>,
     /// An error inside the core's callbacks (a transmission the scheduler
     /// can't take): fails the step.
     error: Option<anyhow::Error>,
@@ -1712,6 +1731,29 @@ mod tests {
         );
         assert_eq!(
             s(me, mb, &join_refused(tag, 1, 2), Some("rx")),
+            Sorted::Dropped("mailbox")
+        );
+        let join_ack =
+            |t: GroupTag, v: u32| [&[mailbox::JOIN_ACK][..], &t.0, &v.to_be_bytes()].concat();
+        assert_eq!(s(me, mb, &join_ack(tag, 1), None), app("chat"));
+        assert_eq!(
+            s(me, other, &join_ack(tag, 1), None),
+            Sorted::Dropped("join_ack_not_from_mailbox")
+        );
+        assert_eq!(
+            s(me, mb, &join_ack(GroupTag([8; 16]), 1), None),
+            Sorted::Dropped("join_ack_unknown_group")
+        );
+        assert_eq!(
+            s(me, mb, &join_ack(tag, 0), Some("rx")),
+            Sorted::Dropped("mailbox")
+        );
+        assert_eq!(
+            s(me, mb, &join_ack(tag, 1)[..20], Some("rx")),
+            Sorted::Dropped("mailbox")
+        );
+        assert_eq!(
+            s(me, mb, &[&join_ack(tag, 1)[..], &[0]].concat(), Some("rx")),
             Sorted::Dropped("mailbox")
         );
         assert_eq!(s(me, mb, &stored(tag), None), app("chat"));

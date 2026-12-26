@@ -301,9 +301,16 @@ pub(super) trait Transport {
     fn hello(&mut self, core: usize, generation: u64, bytes: Vec<u8>, expires: Time);
 
     /// Start datagram interface `core`, reported [`LinkChange::Opened`]:
-    /// afresh at boot epoch `boot`, which is durable, or with `None`
-    /// resuming where it stopped.
-    fn start_radio(&mut self, core: usize, boot: Option<u16>) -> Result<()>;
+    /// `Some((boot, addr))` starts afresh at durable boot epoch `boot`
+    /// (updating its active address to `addr` when `Some`), or `None` resumes
+    /// where it stopped, returning any restored bindings ([`LinkChange::Bound`]).
+    /// `active` as for [`Transport::on_event`].
+    fn start_radio(
+        &mut self,
+        core: usize,
+        fresh: Option<(u16, Option<mesh_link::Addr>)>,
+        active: &dyn Fn(&LinkId) -> Option<usize>,
+    ) -> Result<Vec<LinkChange>>;
 
     /// Serve LoRa interface `l`, just added (spec/app.md §8, Adding and
     /// removing), at core link `core`, with settings `s`, for node
@@ -377,6 +384,12 @@ pub(super) trait Transport {
     /// Rebind ephemeral QUIC sockets (`port == 0`) to fresh OS sockets and
     /// wake sleeping dialers (mobile resume / network change).
     fn rebind_quic(&mut self);
+
+    /// Suspend QUIC links and dialers cleanly while keeping LoRa radios active.
+    fn suspend_quic(&mut self);
+
+    /// Resume QUIC links and dialers after [`Transport::suspend_quic`].
+    fn resume_quic(&mut self, links: &[Link]);
 
     /// Stop: close what is open.
     fn shutdown(&mut self);
@@ -595,12 +608,17 @@ impl Transport for Net {
         }
     }
 
-    fn start_radio(&mut self, core: usize, boot: Option<u16>) -> Result<()> {
+    fn start_radio(
+        &mut self,
+        core: usize,
+        fresh: Option<(u16, Option<mesh_link::Addr>)>,
+        active: &dyn Fn(&LinkId) -> Option<usize>,
+    ) -> Result<Vec<LinkChange>> {
         let r = self
             .radio_at(core)
             .with_context(|| format!("no radio interface at core link {core}"))?;
         let iface = r.iface().clone();
-        r.start(boot)
+        r.start(fresh, active)
             .with_context(|| format!("starting interface {iface}"))
     }
 
@@ -702,6 +720,14 @@ impl Transport for Net {
 
     fn rebind_quic(&mut self) {
         self.quic.rebind_ephemeral();
+    }
+
+    fn suspend_quic(&mut self) {
+        self.quic.suspend();
+    }
+
+    fn resume_quic(&mut self, links: &[Link]) {
+        self.quic.resume(links);
     }
 
     fn shutdown(&mut self) {

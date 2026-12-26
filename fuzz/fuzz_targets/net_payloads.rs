@@ -31,6 +31,12 @@ fuzz_target!(|data: &[u8]| {
         let again = a.encode().expect("decoded Announce re-encodes");
         assert_eq!(again, data, "Announce decode -> encode changed bytes");
         assert_eq!(Announce::decode(&again).expect("re-decodes"), a);
+        if let Some(compact) = a.gateway_cred {
+            assert!(a.addr.is_some(), "gateway_cred without addr");
+            let chain = cred::decode_chain_compact(&compact, 1, &SUBJECT, &ORIGINATION)
+                .expect("decoded gateway_cred expands");
+            assert_eq!(cred::encode_compact(&chain[0]), compact);
+        }
     }
 
     if let Ok(s) = SeqnoRequest::decode(data) {

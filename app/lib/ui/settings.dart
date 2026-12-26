@@ -68,7 +68,7 @@ class SettingsScreen extends ConsumerWidget {
               ),
             ),
           ),
-          // Only where Tycus posts notifications (Android).
+          // Only where Tycus posts notifications (Android and iOS).
           if (notifications != null) ...[
             const SectionHeading('Notifications'),
             _NotificationsRow(notifications),
@@ -127,14 +127,16 @@ void _showKnownLimitations(BuildContext context) {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              '• Background delivery on iOS: iOS suspends Tycus when '
-              'backgrounded and push notifications are not yet enabled. Open '
-              'the app to sync new messages.',
+              '• Background delivery on iOS: generic “New message” push alerts '
+              'wake Tycus via the push relay when connected to a home server, '
+              'and iOS also checks periodically while suspended (or stays awake '
+              'for an active BLE RNode radio). Open the app to decrypt and sync '
+              'immediately.',
             ),
             SizedBox(height: Space.s),
             Text(
               '• Offline storage: conversations backed by a home-node mailbox '
-              'keep messages for up to 30 days (64 MiB) and catch up when you '
+              'keep messages for up to 30 days (1 MiB) and catch up when you '
               'reopen Tycus. Mailbox-less groups rely on a 1 MiB replay cache '
               'and lose older messages while offline.',
             ),

@@ -15,7 +15,7 @@ Future<void> main() async {
   registerTycusLicenses();
   try {
     await RustLib.init();
-    final notifications = await AndroidNotifications.create();
+    final notifications = await PlatformNotifications.create();
     runApp(
       ProviderScope(
         // No automatic retries: the next change tick asks again anyway.

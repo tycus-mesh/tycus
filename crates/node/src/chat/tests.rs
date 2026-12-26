@@ -3340,13 +3340,15 @@ fn removed_and_left_members_can_be_readded_with_a_fresh_offer() {
 }
 
 fn sample_attachment(caption: &str) -> AttachmentDescriptor {
+    // 80,000 B plaintext pads to 131,072 B (2 full 64 KiB chunks) in format 0x02.
     AttachmentDescriptor {
+        format: ATTACHMENT_FORMAT_V2,
         media_kind: MediaKind::Photo,
         mime: "image/webp".into(),
         blob_id: [0x33; 32],
         key: [0x44; 32],
         plaintext_size: 80_000,
-        ciphertext_size: 80_000 + 2 * 16,
+        ciphertext_size: 131_072 + 2 * 16,
         width: 1280,
         height: 960,
         duration_ms: 0,
@@ -3479,15 +3481,31 @@ fn send_and_receive_attachment_acks_retries_dedups_and_deletes() {
     bob.sync(); // tombstone blocks resurrection
     assert_eq!(bob.chat().history(tag).unwrap().len(), 1);
 
-    // Unknown attachment format byte (0x02) is ignored cleanly (not dropped).
+    // Legacy format 0x01 attachment still decodes and delivers cleanly.
+    let desc_v1 = AttachmentDescriptor {
+        format: ATTACHMENT_FORMAT_V1,
+        ciphertext_size: 80_000 + 2 * 16,
+        ..sample_attachment("legacy v1")
+    };
+    let id_v1 = alice
+        .chat()
+        .send_attachment(tag, &desc_v1, &mut alice.d)
+        .unwrap();
+    bob.sync();
+    assert_eq!(
+        bob.chat().attachment(tag, alice.id(), id_v1).unwrap(),
+        Some(desc_v1)
+    );
+
+    // Unknown attachment format byte (0x03) is ignored cleanly (not dropped).
     let mut future = vec![envelope::ATTACHMENT];
     future.extend_from_slice(&[0x99; 8]);
-    future.push(0x02);
-    future.extend_from_slice(b"future v2 payload");
+    future.push(0x03);
+    future.extend_from_slice(b"future v3 payload");
     send_plain(&mut alice, tag, &future);
     let stats = bob.sync();
     assert_eq!(stats.dropped, 0);
-    assert_eq!(bob.chat().history(tag).unwrap().len(), 1);
+    assert_eq!(bob.chat().history(tag).unwrap().len(), 2);
 }
 
 #[test]
@@ -10855,4 +10873,1119 @@ fn a_restored_post_quantum_member_rejoins() {
     // The commit that replaces its leaf comes before its Welcome.
     members[1].sync();
     assert_together(&mut members, tag, 3, "restored");
+}
+
+/// RFC 9420 PrivateMessage padding (`MLS_PADDING_SIZE = 104`):
+/// - Ack, short Name (1..=8 B), and short Text (0..=12 B) all pad to the exact
+///   same wire size and fit in one 233-byte LoRa frame under `net` v5
+///   `CompactRef` (including for 2-byte epoch varints, epoch >= 128).
+/// - `MAX_TEXT_BYTES` (16,000 B) stays within `MAX_GROUP_PAYLOAD` (16,338 B).
+/// - Classic and post-quantum `UpdateProposal`s stay within their limits.
+#[test]
+fn mls_padding_wire_sizes_fit_lora_frame_and_protocol_limits() {
+    use mesh_core::msg::{Dest, Kind, NetMessage, SourceAuth};
+
+    const LORA_FRAME_ROOM: usize = 233;
+    const COMPACT_REF_HEADER: usize = 92;
+
+    let compact_wire_len = |tag: GroupTag, payload: Vec<u8>| -> usize {
+        let m = NetMessage {
+            kind: Kind::Data,
+            id: MsgId([1; 8]),
+            src: NodeId([2; 16]),
+            dest: Dest::Group(tag),
+            hop_limit: 8,
+            hops: 0,
+            age_ms: 0,
+            lifetime_s: 3600,
+            priority: 1,
+            cap: None,
+            cap_ref: Some([3; 8]),
+            router_join: false,
+            auth: Some(SourceAuth {
+                public: [4; 32],
+                sig: [5; 64],
+            }),
+            payload,
+        };
+        let encoded = m.encode_without_pub().unwrap();
+        assert_eq!(encoded.len(), COMPACT_REF_HEADER + m.payload.len());
+        encoded.len()
+    };
+
+    // 1. Ack, short Name (1..=8 B), and short Text (0..=12 B) all produce
+    //    identical `App` envelope lengths (140 B at epoch < 128 -> 232 B on wire)
+    //    and fit in a single 233-byte LoRa frame even at epoch >= 128 (141 B -> 233 B).
+    let (net, mut alice, mut bob, tag) = pair();
+    net.borrow_mut().effects.clear();
+    alice.chat().send(tag, "hi", &mut alice.d).unwrap();
+    let short_text_len = sent_sizes(&net, envelope::APP)[0];
+    net.borrow_mut().effects.clear();
+    bob.sync(); // sends Ack back to Alice
+    let ack_len = sent_sizes(&net, envelope::APP)[0];
+    assert_eq!(
+        ack_len, short_text_len,
+        "Ack and short Text must have identical padded wire size"
+    );
+    assert_eq!(ack_len, 140, "epoch < 128 padded App envelope is 140 B");
+    assert_eq!(compact_wire_len(tag, vec![0; ack_len]), 232);
+    assert!(compact_wire_len(tag, vec![0; ack_len]) <= LORA_FRAME_ROOM);
+
+    // Every Text length 0..=12 and every short Name length 1..=8 produces the
+    // exact same padded App envelope length as Ack.
+    for text_len in 0..=12usize {
+        net.borrow_mut().effects.clear();
+        alice
+            .chat()
+            .send(tag, &"a".repeat(text_len), &mut alice.d)
+            .unwrap();
+        let sz = sent_sizes(&net, envelope::APP)[0];
+        assert_eq!(sz, ack_len, "Text of {text_len} B must match Ack size");
+    }
+    // 13-byte Text steps up to the next 104-byte bucket (+104 B).
+    net.borrow_mut().effects.clear();
+    alice
+        .chat()
+        .send(tag, &"a".repeat(13), &mut alice.d)
+        .unwrap();
+    assert_eq!(
+        sent_sizes(&net, envelope::APP)[0],
+        ack_len + MLS_PADDING_SIZE
+    );
+
+    for name_len in 1..=8usize {
+        net.borrow_mut().effects.clear();
+        alice
+            .chat()
+            .set_name(&"n".repeat(name_len), &mut alice.d)
+            .unwrap();
+        let sz = sent_sizes(&net, envelope::APP)[0];
+        assert_eq!(sz, ack_len, "Name of {name_len} B must match Ack size");
+    }
+
+    // Verify 2-byte epoch varint (epoch >= 128) still fits in one 233-byte LoRa frame:
+    // take a real padded App MLSMessage and rewrite its epoch to 128 before compressing.
+    let sample_env = net
+        .borrow()
+        .effects
+        .iter()
+        .find_map(|(_, how, p)| {
+            (*how == "group" && p.first() == Some(&envelope::APP)).then(|| p.clone())
+        })
+        .unwrap();
+    let Body::App { mut msg } = Envelope::decode_for(&sample_env, Some(tag))
+        .unwrap()
+        .unwrap()
+        .body
+    else {
+        unreachable!();
+    };
+    msg[21..29].copy_from_slice(&128u64.to_be_bytes());
+    let epoch128_env = Envelope {
+        tag,
+        body: Body::App { msg },
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(epoch128_env.len(), ack_len + 1);
+    assert_eq!(
+        compact_wire_len(tag, epoch128_env),
+        LORA_FRAME_ROOM,
+        "2-byte epoch varint padded short message must fit in exactly 233 B"
+    );
+
+    // 2. MAX_TEXT_BYTES (16,000 B) fits cleanly within MAX_GROUP_PAYLOAD (16,338 B)
+    //    and classic / post-quantum UpdateProposals fit within their limits.
+    for group_type in [GroupType::Classic, GroupType::PostQuantum] {
+        let (net, mut members, tag) = group_of(group_type, 2);
+        net.borrow_mut().effects.clear();
+        let a = &mut members[0];
+        a.chat()
+            .send(tag, &"x".repeat(MAX_TEXT_BYTES), &mut a.d)
+            .unwrap();
+        let max_text_len = sent_sizes(&net, envelope::APP)[0];
+        assert!(
+            max_text_len <= crate::daemon::MAX_GROUP_PAYLOAD,
+            "{group_type:?} max text ({max_text_len} B) exceeds MAX_GROUP_PAYLOAD"
+        );
+        members[1].sync();
+        assert_eq!(
+            members[1].texts(tag).last().unwrap().1.len(),
+            MAX_TEXT_BYTES
+        );
+
+        net.borrow_mut().effects.clear();
+        let m = &mut members[1];
+        m.chat().rotate_key(tag, &mut m.d).unwrap();
+        let upd_raw = net
+            .borrow()
+            .effects
+            .iter()
+            .find_map(|(_, how, p)| {
+                (*how == "unicast" && p.first() == Some(&envelope::UPDATE_PROPOSAL))
+                    .then(|| p.clone())
+            })
+            .expect("UpdateProposal emitted");
+        let Body::UpdateProposal { msg } = Envelope::decode(&upd_raw).unwrap().unwrap().body else {
+            unreachable!();
+        };
+        assert!(
+            msg.len() <= group_type.max_update_proposal_bytes(),
+            "{group_type:?} padded UpdateProposal ({} B) exceeds {} B limit",
+            msg.len(),
+            group_type.max_update_proposal_bytes()
+        );
+        // Admin commits the padded UpdateProposal cleanly.
+        assert_eq!(members[0].sync().pcs_actions, 1);
+        sync_all(&mut members);
+        assert_together(&mut members, tag, 2, "after padded pcs");
+    }
+}
+
+/// Padded (`padding_size = MLS_PADDING_SIZE`) and legacy unpadded (`padding_size = 0`)
+/// MLS peers interoperate in both directions, and opening an existing `chat.db` with
+/// `padding_size = 0` automatically upgrades its persisted group configuration.
+#[test]
+fn mls_padding_interoperates_with_unpadded_peers_and_upgrades_existing_groups() {
+    let (net, mut alice, mut bob, tag) = pair();
+    let gid = GroupId::from_slice(&tag.0);
+
+    // Hold a single `Chat` handle for Bob and downgrade its persisted OpenMLS
+    // group config to legacy `padding_size = 0` (emulating an older build).
+    let mut bob_chat = bob.chat();
+    {
+        let provider = Provider::new(&bob_chat.conn);
+        let mut g = MlsGroup::load(provider.storage(), &gid).unwrap().unwrap();
+        assert_eq!(g.configuration().padding_size(), MLS_PADDING_SIZE);
+        let legacy_cfg = MlsGroupJoinConfig::builder()
+            .use_ratchet_tree_extension(true)
+            .max_past_epochs(MAX_PAST_EPOCHS)
+            .padding_size(0)
+            .sender_ratchet_configuration(SenderRatchetConfiguration::new(OUT_OF_ORDER, 1000))
+            .build();
+        g.set_configuration(provider.storage(), &legacy_cfg)
+            .unwrap();
+    }
+
+    // Padded Alice -> unpadded Bob (Text) and unpadded Bob -> padded Alice (Ack + Text).
+    net.borrow_mut().effects.clear();
+    alice.chat().send(tag, "hi", &mut alice.d).unwrap();
+    let padded_len = sent_sizes(&net, envelope::APP)[0];
+    assert_eq!(padded_len, 140);
+
+    net.borrow_mut().effects.clear();
+    bob_chat.sync(&mut bob.d).unwrap();
+    let bob_texts: Vec<_> = bob_chat
+        .history(tag)
+        .unwrap()
+        .into_iter()
+        .map(|l| (l.src, l.text))
+        .collect();
+    assert_eq!(bob_texts, vec![(alice.id(), "hi".into())]);
+    let unpadded_ack_len = sent_sizes(&net, envelope::APP)[0];
+    assert!(
+        unpadded_ack_len < padded_len,
+        "unpadded peer should emit shorter Ack ({unpadded_ack_len} < {padded_len})"
+    );
+
+    net.borrow_mut().effects.clear();
+    bob_chat.send(tag, "yo", &mut bob.d).unwrap();
+    let unpadded_text_len = sent_sizes(&net, envelope::APP)[0];
+    assert!(unpadded_text_len < padded_len);
+
+    // Padded Alice decrypts both unpadded Ack and unpadded Text cleanly.
+    alice.sync();
+    assert_eq!(delivery(&alice, tag), vec![Delivery::Delivered]);
+    assert_eq!(
+        alice.texts(tag),
+        vec![(alice.id(), "hi".into()), (bob.id(), "yo".into())]
+    );
+
+    // Unpadded Bob proposes a PCS UpdateProposal and padded Alice commits it;
+    // unpadded Bob processes Alice's padded CommitBundle cleanly.
+    bob_chat.rotate_key(tag, &mut bob.d).unwrap();
+    assert_eq!(alice.sync().pcs_actions, 1);
+    bob_chat.sync(&mut bob.d).unwrap();
+
+    // Confirm Bob is still unpadded before reopen, then drop and reopen via `Chat::open`:
+    // reopening automatically upgrades `padding_size` from `0` to `MLS_PADDING_SIZE`.
+    {
+        let provider = Provider::new(&bob_chat.conn);
+        let g = MlsGroup::load(provider.storage(), &gid).unwrap().unwrap();
+        assert_eq!(g.configuration().padding_size(), 0);
+    }
+    drop(bob_chat);
+    {
+        let c = bob.chat();
+        let provider = Provider::new(&c.conn);
+        let g = MlsGroup::load(provider.storage(), &gid).unwrap().unwrap();
+        assert_eq!(g.configuration().padding_size(), MLS_PADDING_SIZE);
+    }
+    net.borrow_mut().effects.clear();
+    bob.chat().send(tag, "now padded", &mut bob.d).unwrap();
+    assert_eq!(sent_sizes(&net, envelope::APP)[0], padded_len);
+    alice.sync();
+    assert_eq!(
+        alice.texts(tag).last().unwrap(),
+        &(bob.id(), "now padded".into())
+    );
+}
+
+#[test]
+fn retry_due_and_manual_retry_requeue_join_for_unconfirmed_mailboxes_before_resend() {
+    let clock = TestClock::freeze();
+    let net = Rc::new(RefCell::new(Net::default()));
+    net.borrow_mut().expire_at_once = true;
+    let mut alice = Member::new(&net);
+    let mb1 = NodeId([0xB1; 16]);
+    let mb2 = NodeId([0xB2; 16]);
+
+    let mut chat = alice.chat();
+    let tag = chat
+        .create("stall-heal", vec![mb1, mb2], &mut alice.d)
+        .unwrap();
+    // Initial Joins were sent on create.
+    assert_eq!(net.borrow().inbox.get(&mb1).map_or(0, |q| q.len()), 1);
+    assert_eq!(net.borrow().inbox.get(&mb2).map_or(0, |q| q.len()), 1);
+
+    // Send two messages that both miss their deadline in the same retry_due pass.
+    chat.send(tag, "msg-1", &mut alice.d).unwrap();
+    chat.send(tag, "msg-2", &mut alice.d).unwrap();
+    net.borrow_mut().effects.clear();
+    net.borrow_mut().inbox.get_mut(&mb1).unwrap().clear();
+    net.borrow_mut().inbox.get_mut(&mb2).unwrap().clear();
+
+    // One sync pass: both messages retry, but each unconfirmed mailbox gets only
+    // ONE deduplicated Join, and Joins are sent BEFORE the retried SendGroups.
+    chat.sync(&mut alice.d).unwrap();
+    assert_eq!(net.borrow().inbox.get(&mb1).map_or(0, |q| q.len()), 1);
+    assert_eq!(net.borrow().inbox.get(&mb2).map_or(0, |q| q.len()), 1);
+    let kinds: Vec<&str> = net
+        .borrow()
+        .effects
+        .iter()
+        .filter(|e| e.0 == alice.id())
+        .map(|e| e.1)
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["unicast", "unicast", "group", "group"],
+        "Join refreshes must precede retried SendGroups and be deduplicated per mailbox"
+    );
+
+    // Confirm mb1 via Stored ack for msg-1; mb2 remains unconfirmed.
+    let net_id_1: Vec<u8> = chat
+        .conn
+        .query_row(
+            "SELECT net_id FROM outgoing WHERE tag = ?1 ORDER BY rowid ASC LIMIT 1",
+            params![&tag.0[..]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    net.borrow_mut()
+        .inbox
+        .entry(alice.id())
+        .or_default()
+        .push_back(AppDelivery {
+            msg_id: MsgId(random()),
+            src: mb1,
+            group: None,
+            payload: [&[STORED][..], &tag.0, &alice.id().0, &net_id_1].concat(),
+            meta: None,
+        });
+    net.borrow_mut().inbox.get_mut(&mb1).unwrap().clear();
+    net.borrow_mut().inbox.get_mut(&mb2).unwrap().clear();
+
+    // Next sync: msg-1 settles as Stored (confirming mb1), while msg-2 retries
+    // (attempt 3 -> pending) and refreshes ONLY unconfirmed mb2.
+    chat.sync(&mut alice.d).unwrap();
+    assert_eq!(net.borrow().inbox.get(&mb1).map_or(0, |q| q.len()), 0);
+    assert_eq!(net.borrow().inbox.get(&mb2).map_or(0, |q| q.len()), 1);
+
+    // Next sync: msg-2 hits MAX_ATTEMPTS -> NotDelivered, and STILL refreshes mb2.
+    net.borrow_mut().inbox.get_mut(&mb2).unwrap().clear();
+    chat.sync(&mut alice.d).unwrap();
+    assert_eq!(net.borrow().inbox.get(&mb1).map_or(0, |q| q.len()), 0);
+    assert_eq!(net.borrow().inbox.get(&mb2).map_or(0, |q| q.len()), 1);
+    let hist = chat.history(tag).unwrap();
+    assert_eq!(hist[0].delivery, Some(Delivery::Stored));
+    assert_eq!(hist[1].delivery, Some(Delivery::NotDelivered));
+
+    // Manual retry of msg-2: refreshes ONLY unconfirmed mb2 BEFORE re-sending group Text.
+    let msg2_id = hist[1].id;
+    net.borrow_mut().expire_at_once = false;
+    net.borrow_mut().effects.clear();
+    net.borrow_mut().inbox.get_mut(&mb1).unwrap().clear();
+    net.borrow_mut().inbox.get_mut(&mb2).unwrap().clear();
+    chat.retry(tag, msg2_id, &mut alice.d).unwrap();
+    assert_eq!(net.borrow().inbox.get(&mb1).map_or(0, |q| q.len()), 0);
+    assert_eq!(net.borrow().inbox.get(&mb2).map_or(0, |q| q.len()), 1);
+    let kinds: Vec<&str> = net
+        .borrow()
+        .effects
+        .iter()
+        .filter(|e| e.0 == alice.id())
+        .map(|e| e.1)
+        .collect();
+    assert_eq!(kinds, vec!["unicast", "group"]);
+
+    // Because manual retry reset the periodic timer, an immediate sync does not double-send.
+    net.borrow_mut().inbox.get_mut(&mb2).unwrap().clear();
+    chat.sync(&mut alice.d).unwrap();
+    assert_eq!(net.borrow().inbox.get(&mb2).map_or(0, |q| q.len()), 0);
+    drop(clock);
+}
+
+#[test]
+fn sync_periodic_join_backoff_follows_schedule_stops_at_cap_and_prunes_on_confirm() {
+    let clock = TestClock::freeze();
+    let net = Rc::new(RefCell::new(Net::default()));
+    let mut alice = Member::new(&net);
+    let mb1 = NodeId([0xB1; 16]);
+
+    let mut chat = alice.chat();
+    let tag = chat.create("backoff", vec![mb1], &mut alice.d).unwrap();
+    let joins = || net.borrow().inbox.get(&mb1).map_or(0, |q| q.len());
+    assert_eq!(joins(), 1, "initial Join on create");
+
+    // Immediate sync and sync just before 60s must not fire a duplicate Join.
+    chat.sync(&mut alice.d).unwrap();
+    assert_eq!(joins(), 1);
+    clock.set_offset(59);
+    chat.sync(&mut alice.d).unwrap();
+    assert_eq!(joins(), 1);
+
+    // Schedule: +60s, +300s (t=360), +900s (t=1260), +3600s (t=4860).
+    for (t, expected) in [
+        (60, 2),
+        (359, 2),
+        (360, 3),
+        (1259, 3),
+        (1260, 4),
+        (4859, 4),
+        (4860, 5),
+    ] {
+        clock.set_offset(t);
+        chat.sync(&mut alice.d).unwrap();
+        assert_eq!(joins(), expected, "unexpected Join count at t={t}");
+    }
+
+    // Cap reached: no further periodic retries even hours later.
+    for t in [10_000, 50_000] {
+        clock.set_offset(t);
+        chat.sync(&mut alice.d).unwrap();
+        assert_eq!(joins(), 5, "must stay capped at t={t}");
+    }
+
+    // Explicit refresh_group_mailboxes sends immediately and resets the backoff cleanly.
+    chat.refresh_group_mailboxes(tag, &mut alice.d).unwrap();
+    assert_eq!(joins(), 6);
+    chat.sync(&mut alice.d).unwrap();
+    assert_eq!(joins(), 6, "no double-send right after explicit refresh");
+    clock.set_offset(50_060);
+    chat.sync(&mut alice.d).unwrap();
+    assert_eq!(
+        joins(),
+        7,
+        "periodic retry resumes 60s after explicit refresh"
+    );
+
+    // Simulated app restart: first sync initializes +60s instead of firing immediately.
+    drop(chat);
+    let mut restarted = alice.chat();
+    restarted.sync(&mut alice.d).unwrap();
+    assert_eq!(joins(), 7, "no immediate startup storm on restart");
+    clock.set_offset(50_120);
+    restarted.sync(&mut alice.d).unwrap();
+    assert_eq!(joins(), 8, "heals 60s after restart");
+
+    // Confirm mb1 via Stored ack: stops periodic retries and prunes in-memory entry.
+    restarted.send(tag, "confirm", &mut alice.d).unwrap();
+    let net_id: Vec<u8> = restarted
+        .conn
+        .query_row(
+            "SELECT net_id FROM outgoing WHERE tag = ?1 ORDER BY rowid DESC LIMIT 1",
+            params![&tag.0[..]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    net.borrow_mut()
+        .inbox
+        .entry(alice.id())
+        .or_default()
+        .push_back(AppDelivery {
+            msg_id: MsgId(random()),
+            src: mb1,
+            group: None,
+            payload: [&[STORED][..], &tag.0, &alice.id().0, &net_id].concat(),
+            meta: None,
+        });
+    restarted.sync(&mut alice.d).unwrap();
+    assert!(restarted.mailbox_join_retries.is_empty());
+    clock.set_offset(60_000);
+    restarted.sync(&mut alice.d).unwrap();
+    assert_eq!(joins(), 8, "no more Join retries after confirmation");
+}
+
+#[test]
+fn mailbox_status_and_full_refused_notices_track_confirm_dismiss_and_readd() {
+    let net = Rc::new(RefCell::new(Net::default()));
+    let mut alice = Member::new(&net);
+    let mut bob = Member::new(&net);
+    let mb1 = NodeId([0xB1; 16]);
+    let mb2 = NodeId([0xB2; 16]);
+
+    let tag = alice
+        .chat()
+        .create("status-test", vec![mb1, mb2], &mut alice.d)
+        .unwrap();
+    let offer = alice.chat().offer(tag, 600).unwrap();
+    bob.chat().accept(&offer, &mut bob.d).unwrap();
+    alice.sync();
+    bob.sync();
+
+    // Admin sees both listed mailboxes as unconfirmed; non-admin sees empty lists.
+    let a_st = &alice.chat().status().unwrap()[0];
+    assert_eq!(a_st.unconfirmed_mailboxes, vec![mb1, mb2]);
+    assert!(a_st.full_refused_mailboxes.is_empty());
+    let b_st = &bob.chat().status().unwrap()[0];
+    assert!(b_st.unconfirmed_mailboxes.is_empty());
+    assert!(b_st.full_refused_mailboxes.is_empty());
+
+    // Non-admin cannot dismiss notices.
+    assert!(bob.chat().dismiss_mailbox_full_notices(tag).is_err());
+
+    // mb1 answers JoinRefused(full, v1): dropped from mailboxes/unconfirmed, added to full_refused.
+    net.borrow_mut()
+        .inbox
+        .entry(alice.id())
+        .or_default()
+        .push_back(AppDelivery {
+            msg_id: MsgId(random()),
+            src: mb1,
+            group: None,
+            payload: [&[JOIN_REFUSED][..], &tag.0, &1u32.to_be_bytes(), &[FULL]].concat(),
+            meta: None,
+        });
+    alice.sync();
+    let a_st = &alice.chat().status().unwrap()[0];
+    assert_eq!(a_st.mailboxes, vec![mb2]);
+    assert_eq!(a_st.unconfirmed_mailboxes, vec![mb2]);
+    assert_eq!(a_st.full_refused_mailboxes, vec![mb1]);
+
+    // Admin dismisses the notice.
+    alice.chat().dismiss_mailbox_full_notices(tag).unwrap();
+    let a_st = &alice.chat().status().unwrap()[0];
+    assert!(a_st.full_refused_mailboxes.is_empty());
+
+    // mb2 also refuses full; re-adding mb2 clears refused_full and puts it back in unconfirmed.
+    net.borrow_mut()
+        .inbox
+        .entry(alice.id())
+        .or_default()
+        .push_back(AppDelivery {
+            msg_id: MsgId(random()),
+            src: mb2,
+            group: None,
+            payload: [&[JOIN_REFUSED][..], &tag.0, &1u32.to_be_bytes(), &[FULL]].concat(),
+            meta: None,
+        });
+    alice.sync();
+    let a_st = &alice.chat().status().unwrap()[0];
+    assert!(a_st.mailboxes.is_empty());
+    assert!(a_st.unconfirmed_mailboxes.is_empty());
+    assert_eq!(a_st.full_refused_mailboxes, vec![mb2]);
+
+    alice
+        .chat()
+        .set_group_mailboxes(tag, vec![mb2], &mut alice.d)
+        .unwrap();
+    let a_st = &alice.chat().status().unwrap()[0];
+    assert_eq!(a_st.mailboxes, vec![mb2]);
+    assert_eq!(a_st.unconfirmed_mailboxes, vec![mb2]);
+    assert!(a_st.full_refused_mailboxes.is_empty());
+
+    // Stored ack from mb2 clears unconfirmed_mailboxes.
+    alice.chat().send(tag, "hello", &mut alice.d).unwrap();
+    let net_id: Vec<u8> = alice
+        .chat()
+        .conn
+        .query_row(
+            "SELECT net_id FROM outgoing WHERE tag = ?1 ORDER BY rowid DESC LIMIT 1",
+            params![&tag.0[..]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    net.borrow_mut()
+        .inbox
+        .entry(alice.id())
+        .or_default()
+        .push_back(AppDelivery {
+            msg_id: MsgId(random()),
+            src: mb2,
+            group: None,
+            payload: [&[STORED][..], &tag.0, &alice.id().0, &net_id].concat(),
+            meta: None,
+        });
+    alice.sync();
+    let a_st = &alice.chat().status().unwrap()[0];
+    assert!(a_st.unconfirmed_mailboxes.is_empty());
+    assert!(a_st.full_refused_mailboxes.is_empty());
+}
+
+#[test]
+fn join_ack_confirms_shortens_pending_deadlines_and_ignores_stale_or_duplicate() {
+    let clock = TestClock::freeze();
+    let net = Rc::new(RefCell::new(Net::default()));
+    let mut alice = Member::new(&net);
+    let mut bob = Member::new(&net);
+    let mb1 = NodeId([0xB1; 16]);
+    let mb2 = NodeId([0xB2; 16]);
+    let stranger = NodeId([0xEE; 16]);
+
+    let mut chat = alice.chat();
+    let tag = chat
+        .create("join-ack", vec![mb1, mb2], &mut alice.d)
+        .unwrap();
+    let offer = chat.offer(tag, 600).unwrap();
+    bob.chat().accept(&offer, &mut bob.d).unwrap();
+    chat.sync(&mut alice.d).unwrap();
+    bob.sync();
+
+    let push_join_ack = |to: NodeId, src: NodeId, t: GroupTag, ver: u32| {
+        net.borrow_mut()
+            .inbox
+            .entry(to)
+            .or_default()
+            .push_back(AppDelivery {
+                msg_id: MsgId(random()),
+                src,
+                group: None,
+                payload: [&[JOIN_ACK][..], &t.0, &ver.to_be_bytes()].concat(),
+                meta: None,
+            });
+    };
+    let processed_count = |c: &Chat<NodeKey>| -> i64 {
+        c.conn
+            .query_row("SELECT count(*) FROM processed", [], |r| r.get(0))
+            .unwrap()
+    };
+
+    // Seed periodic Join backoff state for mb1 & mb2.
+    chat.sync(&mut alice.d).unwrap();
+    assert!(chat.mailbox_join_retries.contains_key(&(tag, mb1)));
+    assert!(chat.mailbox_join_retries.contains_key(&(tag, mb2)));
+
+    // Create 5 outgoing rows with distinct states/deadlines:
+    // 1. long_pending (attempts=1, deadline=now+600) -> MUST shorten to now+2
+    // 2. soon_pending (attempts=1, deadline=now+1) -> MUST stay now+1 (not pushed out)
+    // 3. last_attempt (attempts=MAX_ATTEMPTS, deadline=now+600) -> MUST stay now+600
+    // 4. stored_row (state='stored', deadline=now+600) -> MUST stay untouched
+    // 5. failed_row (state='not_delivered', deadline=NULL) -> MUST stay untouched
+    chat.send(tag, "long", &mut alice.d).unwrap();
+    chat.send(tag, "soon", &mut alice.d).unwrap();
+    chat.send(tag, "last", &mut alice.d).unwrap();
+    chat.send(tag, "stored", &mut alice.d).unwrap();
+    chat.send(tag, "failed", &mut alice.d).unwrap();
+    let hist = chat.history(tag).unwrap();
+    let (id_long, id_soon, id_last, id_stored, id_failed) =
+        (hist[0].id, hist[1].id, hist[2].id, hist[3].id, hist[4].id);
+    let now = now_s();
+    chat.conn
+        .execute(
+            "UPDATE outgoing SET deadline = ?2 WHERE tag = ?1 AND msg_id = ?3",
+            params![&tag.0[..], now + 600, &id_long[..]],
+        )
+        .unwrap();
+    chat.conn
+        .execute(
+            "UPDATE outgoing SET deadline = ?2 WHERE tag = ?1 AND msg_id = ?3",
+            params![&tag.0[..], now + 1, &id_soon[..]],
+        )
+        .unwrap();
+    chat.conn
+        .execute(
+            "UPDATE outgoing SET attempts = ?2, deadline = ?3 WHERE tag = ?1 AND msg_id = ?4",
+            params![&tag.0[..], MAX_ATTEMPTS, now + 600, &id_last[..]],
+        )
+        .unwrap();
+    chat.conn
+        .execute(
+            "UPDATE outgoing SET state = 'stored', deadline = ?2 WHERE tag = ?1 AND msg_id = ?3",
+            params![&tag.0[..], now + 600, &id_stored[..]],
+        )
+        .unwrap();
+    chat.conn
+        .execute(
+            "UPDATE outgoing SET state = 'not_delivered', deadline = NULL WHERE tag = ?1 AND msg_id = ?2",
+            params![&tag.0[..], &id_failed[..]],
+        )
+        .unwrap();
+
+    // Drain Alice's 5 messages on Bob first, then verify non-admin ignores JoinAck
+    // cleanly without errors or `processed` growth.
+    bob.sync();
+    let bob_processed_before = processed_count(&bob.chat());
+    push_join_ack(bob.id(), mb1, tag, 1);
+    let bob_stats = bob.sync();
+    assert_eq!(bob_stats.dropped, 0);
+    assert_eq!(processed_count(&bob.chat()), bob_processed_before);
+
+    // Wrong cap_version (2 != 1), unknown group, version 0, and truncated payload
+    // are ignored cleanly without confirming or growing `processed`.
+    let proc_before = processed_count(&chat);
+    push_join_ack(alice.id(), mb1, tag, 2);
+    push_join_ack(alice.id(), mb1, GroupTag([0x99; 16]), 1);
+    push_join_ack(alice.id(), mb1, tag, 0);
+    net.borrow_mut()
+        .inbox
+        .entry(alice.id())
+        .or_default()
+        .push_back(AppDelivery {
+            msg_id: MsgId(random()),
+            src: mb1,
+            group: None,
+            payload: vec![JOIN_ACK; 20],
+            meta: None,
+        });
+    let st = chat.sync(&mut alice.d).unwrap();
+    assert_eq!(st.dropped, 0);
+    assert_eq!(processed_count(&chat), proc_before);
+    assert_eq!(
+        store::mailbox_state(&chat.conn, tag, mb1).unwrap(),
+        Some((1, false, false))
+    );
+
+    // Unlisted stranger is rejected (dropped).
+    push_join_ack(alice.id(), stranger, tag, 1);
+    let st = chat.sync(&mut alice.d).unwrap();
+    assert_eq!(st.dropped, 1);
+
+    // Matching JoinAck(v1) from mb1 confirms mb1, prunes its retry entry,
+    // and shortens only eligible pending deadlines.
+    push_join_ack(alice.id(), mb1, tag, 1);
+    let st = chat.sync(&mut alice.d).unwrap();
+    assert_eq!(st.dropped, 0);
+    assert_eq!(
+        store::mailbox_state(&chat.conn, tag, mb1).unwrap(),
+        Some((1, false, true))
+    );
+    assert!(!chat.mailbox_join_retries.contains_key(&(tag, mb1)));
+    assert!(chat.mailbox_join_retries.contains_key(&(tag, mb2)));
+    assert_eq!(chat.status().unwrap()[0].unconfirmed_mailboxes, vec![mb2]);
+
+    let deadline_of = |c: &Chat<NodeKey>, id: &[u8; 8]| -> Option<u32> {
+        c.conn
+            .query_row(
+                "SELECT deadline FROM outgoing WHERE tag = ?1 AND msg_id = ?2",
+                params![&tag.0[..], &id[..]],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        deadline_of(&chat, &id_long),
+        Some(now + JOIN_ACK_FAST_RETRY_S)
+    );
+    assert_eq!(
+        deadline_of(&chat, &id_soon),
+        Some(now + 1),
+        "must not push out an already-sooner deadline"
+    );
+    assert_eq!(
+        deadline_of(&chat, &id_last),
+        Some(now + 600),
+        "must not shorten final-attempt pending row into premature NotDelivered"
+    );
+    assert_eq!(deadline_of(&chat, &id_stored), Some(now + 600));
+    assert_eq!(deadline_of(&chat, &id_failed), None);
+    assert_eq!(chat.due_in().unwrap(), Some(1));
+
+    // Duplicate JoinAck(v1) after confirmation must not write or bloat `processed`.
+    let proc_after_confirm = processed_count(&chat);
+    push_join_ack(alice.id(), mb1, tag, 1);
+    let st = chat.sync(&mut alice.d).unwrap();
+    assert_eq!(st.dropped, 0);
+    assert_eq!(processed_count(&chat), proc_after_confirm);
+
+    // Delayed JoinRefused(v1, FULL) from confirmed mb1 is ignored.
+    net.borrow_mut()
+        .inbox
+        .entry(alice.id())
+        .or_default()
+        .push_back(AppDelivery {
+            msg_id: MsgId(random()),
+            src: mb1,
+            group: None,
+            payload: [&[JOIN_REFUSED][..], &tag.0, &1u32.to_be_bytes(), &[FULL]].concat(),
+            meta: None,
+        });
+    chat.sync(&mut alice.d).unwrap();
+    assert_eq!(chat.status().unwrap()[0].mailboxes, vec![mb1, mb2]);
+
+    // Advancing clock by 2s fires retry_due for `long` (and `soon`), without
+    // sending any Join refresh for already-confirmed mb1.
+    net.borrow_mut().inbox.get_mut(&mb1).unwrap().clear();
+    net.borrow_mut().inbox.get_mut(&mb2).unwrap().clear();
+    clock.set_offset(2);
+    chat.sync(&mut alice.d).unwrap();
+    let attempts_long: u32 = chat
+        .conn
+        .query_row(
+            "SELECT attempts FROM outgoing WHERE tag = ?1 AND msg_id = ?2",
+            params![&tag.0[..], &id_long[..]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        attempts_long, 2,
+        "shortened pending message retried after 2s"
+    );
+    assert_eq!(
+        net.borrow().inbox.get(&mb1).map_or(0, |q| q.len()),
+        0,
+        "confirmed mb1 must not receive redundant Join refreshes"
+    );
+    assert_eq!(
+        net.borrow().inbox.get(&mb2).map_or(0, |q| q.len()),
+        1,
+        "still-unconfirmed mb2 still gets Join refresh on retry"
+    );
+
+    // Older server fallback: mb2 sends Stored (no JoinAck) -> still confirms mb2!
+    let net_id_long: Vec<u8> = chat
+        .conn
+        .query_row(
+            "SELECT net_id FROM outgoing WHERE tag = ?1 AND msg_id = ?2",
+            params![&tag.0[..], &id_long[..]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    net.borrow_mut()
+        .inbox
+        .entry(alice.id())
+        .or_default()
+        .push_back(AppDelivery {
+            msg_id: MsgId(random()),
+            src: mb2,
+            group: None,
+            payload: [&[STORED][..], &tag.0, &alice.id().0, &net_id_long].concat(),
+            meta: None,
+        });
+    chat.sync(&mut alice.d).unwrap();
+    assert_eq!(
+        store::mailbox_state(&chat.conn, tag, mb2).unwrap(),
+        Some((1, false, true))
+    );
+    assert!(chat.mailbox_join_retries.is_empty());
+
+    // Remove mb1 -> late JoinAck(v1) from removed mb1 is ignored cleanly (no drop, no processed bloat).
+    chat.set_group_mailboxes(tag, vec![mb2], &mut alice.d)
+        .unwrap();
+    let proc_removed = processed_count(&chat);
+    push_join_ack(alice.id(), mb1, tag, 1);
+    let st = chat.sync(&mut alice.d).unwrap();
+    assert_eq!(st.dropped, 0);
+    assert_eq!(processed_count(&chat), proc_removed);
+
+    // Re-add mb1 (now cap_version = 2): stale JoinAck(v1) does NOT confirm, matching JoinAck(v2) DOES.
+    chat.set_group_mailboxes(tag, vec![mb2, mb1], &mut alice.d)
+        .unwrap();
+    assert_eq!(
+        store::mailbox_state(&chat.conn, tag, mb1).unwrap(),
+        Some((2, false, false))
+    );
+    let proc_readd = processed_count(&chat);
+    push_join_ack(alice.id(), mb1, tag, 1);
+    let st = chat.sync(&mut alice.d).unwrap();
+    assert_eq!(st.dropped, 0);
+    assert_eq!(processed_count(&chat), proc_readd);
+    assert_eq!(
+        store::mailbox_state(&chat.conn, tag, mb1).unwrap(),
+        Some((2, false, false))
+    );
+    push_join_ack(alice.id(), mb1, tag, 2);
+    chat.sync(&mut alice.d).unwrap();
+    assert_eq!(
+        store::mailbox_state(&chat.conn, tag, mb1).unwrap(),
+        Some((2, false, true))
+    );
+
+    // Closed admin conversation ignores JoinAck cleanly without drops or processed growth.
+    chat.conn
+        .execute(
+            "UPDATE conversations SET closed = 1 WHERE tag = ?1",
+            params![&tag.0[..]],
+        )
+        .unwrap();
+    chat.conn
+        .execute(
+            "UPDATE group_mailboxes SET confirmed = 0 WHERE tag = ?1 AND node = ?2",
+            params![&tag.0[..], &mb1.0[..]],
+        )
+        .unwrap();
+    let proc_closed = processed_count(&chat);
+    push_join_ack(alice.id(), mb1, tag, 2);
+    let st = chat.sync(&mut alice.d).unwrap();
+    assert_eq!(st.dropped, 0);
+    assert_eq!(processed_count(&chat), proc_closed);
+    assert_eq!(
+        store::mailbox_state(&chat.conn, tag, mb1).unwrap(),
+        Some((2, false, false))
+    );
+    drop(clock);
+}
+
+#[test]
+fn reactions_add_replace_remove_noop_padding_and_no_ack() {
+    let (net, mut alice, mut bob, tag) = pair();
+
+    // Alice sends a message; Bob receives and acks it.
+    alice.chat().send(tag, "hello", &mut alice.d).unwrap();
+    bob.sync();
+    alice.sync();
+    let msg_id = alice.chat().history(tag).unwrap()[0].id;
+
+    // Bob reacts with 👍, then replaces with 25-byte ZWJ 👨‍👩‍👧‍👦, then removes ("").
+    // All three must pad to the exact same 208-byte ciphertext bucket (244 B App envelope),
+    // and Alice must NOT send a Plain::Ack in response even in a 2-person mailboxless chat.
+    let mut wire_sizes = Vec::new();
+    for (emoji, expect_changed) in [
+        ("👍", true),
+        ("👍", false), // no-op repeat sends nothing
+        ("👨‍👩‍👧‍👦", true),
+        ("", true),
+        ("", false), // no-op double-remove sends nothing
+        ("🔥", true),
+    ] {
+        net.borrow_mut().effects.clear();
+        let changed = bob
+            .chat()
+            .react(tag, alice.id(), msg_id, emoji, &mut bob.d)
+            .unwrap();
+        assert_eq!(changed, expect_changed, "emoji={emoji:?}");
+        let sent = sent_sizes(&net, envelope::APP);
+        if expect_changed {
+            assert_eq!(sent.len(), 1);
+            wire_sizes.push(sent[0]);
+        } else {
+            assert!(sent.is_empty(), "no-op react must send no network traffic");
+        }
+
+        // Alice receives and processes without emitting a Plain::Ack.
+        net.borrow_mut().effects.clear();
+        alice.sync();
+        assert!(
+            sent_sizes(&net, envelope::APP).is_empty(),
+            "reactions must never trigger Plain::Ack"
+        );
+
+        let want = if emoji.is_empty() {
+            vec![]
+        } else {
+            vec![(bob.id(), emoji.to_owned())]
+        };
+        for who in [&alice, &bob] {
+            let rs: Vec<_> = who.chat().history(tag).unwrap()[0]
+                .reactions
+                .iter()
+                .map(|r| (r.from, r.emoji.clone()))
+                .collect();
+            assert_eq!(rs, want);
+        }
+    }
+    // Every reaction (4 B emoji, 25 B ZWJ emoji, 0 B removal) pads to the exact same size.
+    assert!(wire_sizes.iter().all(|&s| s == wire_sizes[0]));
+    assert_eq!(wire_sizes[0], 244);
+
+    // Alice can also react to her own message; both reactions coexist.
+    assert!(
+        alice
+            .chat()
+            .react(tag, alice.id(), msg_id, "❤️", &mut alice.d)
+            .unwrap()
+    );
+    bob.sync();
+    for who in [&alice, &bob] {
+        let rs: Vec<_> = who.chat().history(tag).unwrap()[0]
+            .reactions
+            .iter()
+            .map(|r| (r.from, r.emoji.clone()))
+            .collect();
+        assert_eq!(rs, vec![(bob.id(), "🔥".into()), (alice.id(), "❤️".into())]);
+    }
+}
+
+#[test]
+fn reactions_out_of_order_early_arrival_and_orphan_cap() {
+    let (net, mut alice, mut bob, tag) = pair();
+
+    // 1. Reaction arrives BEFORE target Text: Bob holds both deliveries in his
+    // inbox and we reverse their order so the Reaction is processed first.
+    alice.chat().send(tag, "first", &mut alice.d).unwrap();
+    let msg_id = alice.chat().history(tag).unwrap()[0].id;
+    alice
+        .chat()
+        .react(tag, alice.id(), msg_id, "🚀", &mut alice.d)
+        .unwrap();
+    {
+        let mut n = net.borrow_mut();
+        let q = n.inbox.get_mut(&bob.id()).unwrap();
+        assert_eq!(q.len(), 2);
+        let text_del = q.pop_front().unwrap();
+        let react_del = q.pop_front().unwrap();
+        q.push_back(react_del);
+        q.push_back(text_del);
+    }
+    bob.sync();
+    let bob_lines = bob.chat().history(tag).unwrap();
+    assert_eq!(bob_lines.len(), 1);
+    assert_eq!(bob_lines[0].reactions.len(), 1);
+    assert_eq!(bob_lines[0].reactions[0].emoji, "🚀");
+
+    // 2. Out-of-order version convergence: v2 (remove) arrives BEFORE v1 (add);
+    // the removed reaction must stay removed when stale v1 arrives late.
+    alice.chat().send(tag, "second", &mut alice.d).unwrap();
+    bob.sync();
+    let msg2 = alice.chat().history(tag).unwrap()[1].id;
+    alice
+        .chat()
+        .react(tag, alice.id(), msg2, "👍", &mut alice.d)
+        .unwrap(); // v1
+    alice
+        .chat()
+        .react(tag, alice.id(), msg2, "", &mut alice.d)
+        .unwrap(); // v2 (remove)
+    {
+        let mut n = net.borrow_mut();
+        let q = n.inbox.get_mut(&bob.id()).unwrap();
+        assert_eq!(q.len(), 2);
+        let v1 = q.pop_front().unwrap();
+        let v2 = q.pop_front().unwrap();
+        q.push_back(v2);
+        q.push_back(v1);
+    }
+    bob.sync();
+    assert!(bob.chat().history(tag).unwrap()[1].reactions.is_empty());
+
+    // 3. Orphan cap: 70 reactions targeting nonexistent messages from one sender
+    // are capped at MAX_ORPHAN_REACTIONS_PER_SENDER (64), without touching real reactions.
+    let c = bob.chat();
+    for i in 0..70u32 {
+        let mut fake_id = [0u8; 8];
+        fake_id[..4].copy_from_slice(&i.to_be_bytes());
+        store::put_reaction(
+            &c.conn,
+            tag,
+            alice.id(),
+            fake_id,
+            alice.id(),
+            1,
+            "😀",
+            1_000 + i,
+        )
+        .unwrap();
+    }
+    let orphan_count: usize = c
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM reactions r
+             WHERE r.tag = ?1 AND r.reactor = ?2
+               AND NOT EXISTS (
+                   SELECT 1 FROM history h
+                   WHERE h.tag = r.tag AND h.src = r.target_src AND h.msg_id = r.target_msg_id
+               )",
+            params![&tag.0[..], &alice.id().0[..]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(orphan_count, store::MAX_ORPHAN_REACTIONS_PER_SENDER);
+    // Real reaction on msg1 survived untouched.
+    assert_eq!(c.history(tag).unwrap()[0].reactions[0].emoji, "🚀");
+}
+
+#[test]
+fn reactions_delete_message_delete_conversation_stitched_and_backup() {
+    let (net, mut alice, mut bob, tag) = pair();
+    alice.chat().send(tag, "keep", &mut alice.d).unwrap();
+    alice.chat().send(tag, "drop", &mut alice.d).unwrap();
+    bob.sync();
+    let lines = bob.chat().history(tag).unwrap();
+    let keep_id = lines[0].id;
+    let drop_id = lines[1].id;
+
+    bob.chat()
+        .react(tag, alice.id(), keep_id, "👍", &mut bob.d)
+        .unwrap();
+    bob.chat()
+        .react(tag, alice.id(), drop_id, "😂", &mut bob.d)
+        .unwrap();
+    alice.sync();
+
+    // Deleting a message deletes its local reactions and ignores subsequent reactions on it.
+    assert!(
+        alice
+            .chat()
+            .delete_message(tag, alice.id(), drop_id)
+            .unwrap()
+    );
+    bob.chat()
+        .react(tag, alice.id(), drop_id, "🔥", &mut bob.d)
+        .unwrap();
+    alice.sync();
+    let drop_rows: usize = alice
+        .chat()
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM reactions WHERE tag = ?1 AND target_msg_id = ?2",
+            params![&tag.0[..], &drop_id[..]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(drop_rows, 0);
+
+    // Sanitized backup export preserves reactions on surviving messages.
+    #[cfg(feature = "backup")]
+    {
+        let (schema, bytes) = alice
+            .chat()
+            .export_sanitized_db_bytes(crate::backup::MAX_DECOMPRESSED_BYTES)
+            .unwrap();
+        assert_eq!(schema, store::SCHEMA);
+        let conn = Chat::<NodeKey>::validate_imported_bytes(&bytes, schema).unwrap();
+        let exported = store::reactions_for_tag(&conn, tag).unwrap();
+        assert_eq!(exported[&(alice.id(), keep_id)][0].emoji, "👍");
+    }
+
+    // Re-home: stitched history preserves historical reactions from old_tag,
+    // and reacting on the closed old_tag is refused.
+    let new_tag = alice
+        .chat()
+        .rehome_conversation(tag, None, None, None, &mut alice.d)
+        .unwrap();
+    assert!(
+        alice
+            .chat()
+            .react(tag, alice.id(), keep_id, "❤️", &mut alice.d)
+            .is_err()
+    );
+    let stitched = alice.chat().stitched_history(new_tag).unwrap();
+    let old_line = stitched.iter().find_map(|e| match e {
+        StitchedLine::Message { origin_tag, line } if *origin_tag == tag => Some(line),
+        _ => None,
+    });
+    assert_eq!(old_line.unwrap().reactions[0].emoji, "👍");
+
+    // Deleting the new conversation wipes reactions for both new_tag and superseded old_tag.
+    alice
+        .chat()
+        .delete_conversation(new_tag, &mut alice.d)
+        .unwrap();
+    let remaining: usize = alice
+        .chat()
+        .conn
+        .query_row("SELECT COUNT(*) FROM reactions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(remaining, 0);
+    drop(net);
 }

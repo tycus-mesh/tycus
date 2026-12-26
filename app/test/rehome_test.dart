@@ -165,6 +165,7 @@ void main() {
                 text: 'before move',
                 atS: 1700000000,
                 originTag: 'old1',
+                reactions: [],
               ),
             ],
           };
@@ -225,6 +226,7 @@ void main() {
               text: 'before move',
               atS: 1700000000,
               originTag: 'old1',
+              reactions: [],
             ),
             Message(
               from: _dave,
@@ -234,6 +236,7 @@ void main() {
               atS: 1700000200,
               originTag: 'new1',
               systemDivider: 'moved',
+              reactions: [],
             ),
             Message(
               from: _dave,
@@ -242,6 +245,7 @@ void main() {
               text: 'welcome to the new room',
               atS: 1700000300,
               originTag: 'new1',
+              reactions: [],
             ),
           ],
         };
@@ -299,6 +303,7 @@ void main() {
               text: 'before move',
               atS: 1700000000,
               originTag: 'old1',
+              reactions: [],
             ),
           ],
         };
@@ -382,6 +387,7 @@ void main() {
                 text: 'legacy text',
                 atS: 1700000000,
                 originTag: 'old1',
+                reactions: [],
               ),
               Message(
                 from: _bob,
@@ -401,6 +407,7 @@ void main() {
                   durationMs: 0,
                   preview: Uint8List(0),
                 ),
+                reactions: const [],
               ),
               const Message(
                 from: _me,
@@ -410,6 +417,7 @@ void main() {
                 atS: 1700000100,
                 originTag: 'new1',
                 systemDivider: 'moved',
+                reactions: [],
               ),
             ],
           };
@@ -473,6 +481,7 @@ void main() {
                 text: 'old msg',
                 atS: 1700000000,
                 originTag: 'old1',
+                reactions: [],
               ),
             ],
           };
@@ -500,7 +509,7 @@ void main() {
 
         expect(find.byKey(const Key('live rehome dialog')), findsOneWidget);
         expect(find.textContaining('Carol, Dave'), findsOneWidget);
-        expect(find.textContaining('strict group allowlisting'), findsOneWidget);
+        expect(find.textContaining('strict group allowlisting'), findsNothing);
 
         await tester.tap(find.byKey(const Key('confirm rehome')));
         await tester.pumpAndSettle();
@@ -599,6 +608,7 @@ void main() {
                 text: 'hello before backup',
                 atS: 1700000000,
                 originTag: 'old1',
+                reactions: [],
               ),
               Message(
                 from: _carol,
@@ -607,6 +617,7 @@ void main() {
                 text: 'removed later',
                 atS: 1700000010,
                 originTag: 'old1',
+                reactions: [],
               ),
             ],
           };
@@ -714,6 +725,7 @@ void main() {
                 text: 'before move',
                 atS: noon,
                 originTag: 'old1',
+                reactions: const [],
               ),
               Message(
                 from: _me,
@@ -723,6 +735,7 @@ void main() {
                 atS: noon + 60,
                 originTag: 'new1',
                 systemDivider: 'moved',
+                reactions: const [],
               ),
               Message(
                 from: _carol,
@@ -731,6 +744,7 @@ void main() {
                 text: 'same-day after move',
                 atS: noon + 120,
                 originTag: 'new1',
+                reactions: const [],
               ),
             ],
           };
@@ -810,6 +824,7 @@ void main() {
                 text: 'old message',
                 atS: 1700000000,
                 originTag: 'old1',
+                reactions: [],
               ),
             ],
           ),
@@ -829,6 +844,7 @@ void main() {
                 text: 'old message',
                 atS: 1700000000,
                 originTag: 'old1',
+                reactions: [],
               ),
               Message(
                 from: _bob,
@@ -838,6 +854,7 @@ void main() {
                 atS: 1700000100,
                 originTag: 'new1',
                 systemDivider: 'moved',
+                reactions: [],
               ),
             ],
           ),
@@ -856,6 +873,7 @@ void main() {
               text: 'old message',
               atS: 1700000000,
               originTag: 'old1',
+              reactions: [],
             ),
             Message(
               from: _bob,
@@ -865,6 +883,7 @@ void main() {
               atS: 1700000100,
               originTag: 'new1',
               systemDivider: 'moved',
+              reactions: [],
             ),
             Message(
               from: _bob,
@@ -873,6 +892,7 @@ void main() {
               text: 'new message same id',
               atS: 1700000200,
               originTag: 'new1',
+              reactions: [],
             ),
           ],
         ),
@@ -899,6 +919,7 @@ void main() {
                 text: 'first',
                 atS: 1700000000,
                 originTag: 'hopA',
+                reactions: [],
               ),
             ],
             'hopC': const [
@@ -909,6 +930,7 @@ void main() {
                 text: 'first',
                 atS: 1700000000,
                 originTag: 'hopA',
+                reactions: [],
               ),
               Message(
                 from: _bob,
@@ -918,6 +940,7 @@ void main() {
                 atS: 1700000200,
                 originTag: 'hopC',
                 systemDivider: 'moved',
+                reactions: [],
               ),
               Message(
                 from: _bob,
@@ -926,6 +949,7 @@ void main() {
                 text: 'latest',
                 atS: 1700000300,
                 originTag: 'hopC',
+                reactions: [],
               ),
             ],
           };

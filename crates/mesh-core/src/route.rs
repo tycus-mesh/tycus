@@ -990,6 +990,7 @@ mod withdraw_tests {
                 seq,
                 addr: None,
                 services: Vec::new(),
+                gateway_cred: None,
                 metric,
             }
             .encode()

@@ -81,24 +81,6 @@ void main() {
     },
   );
 
-  testWidgets('admin can copy the group tag for mailbox approval', (
-    tester,
-  ) async {
-    const tag = 'aabbccddeeff00112233445566778899';
-    final copied = recordCopies(tester);
-    final f = FakeFacade()..convs = [conv(tag, 'room')];
-    await tester.pumpWidget(harness(f, const MembersScreen(id: tag)));
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.byKey(const Key('mailboxes tile')));
-    await tester.pumpAndSettle();
-
-    expect(find.text(tag), findsOneWidget);
-    await tester.tap(find.byTooltip('Copy group tag'));
-    await tester.pump();
-    expect(copied, [tag]);
-  });
-
   testWidgets(
     'members: shows last active, duplicate-name admin warning, older/newer '
     'hints, and device context in Remove dialog',
@@ -223,7 +205,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Invite to “room”'), findsOneWidget);
-    expect(find.textContaining('It works for 10 minutes.'), findsOneWidget);
+    expect(find.textContaining('It works for 24 hours.'), findsOneWidget);
     expect(
       find.text('offer-c1'),
       findsNothing,

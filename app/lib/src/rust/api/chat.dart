@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 /// Start this process's node on `data_dir` (see `app_core::start`).
 Future<Me> start({required String dataDir, required String name}) =>
@@ -79,6 +79,11 @@ Future<void> setGroupMailboxes({
 /// `app_core::refresh_group_mailboxes`).
 Future<void> refreshGroupMailboxes({required String conv}) =>
     RustLib.instance.api.crateApiChatRefreshGroupMailboxes(conv: conv);
+
+/// Clear any full-mailbox refusal notices for `conv` (admin only, see
+/// `app_core::dismiss_mailbox_full_notices`).
+Future<void> dismissMailboxFullNotices({required String conv}) =>
+    RustLib.instance.api.crateApiChatDismissMailboxFullNotices(conv: conv);
 
 Future<String> offer({required String conv}) =>
     RustLib.instance.api.crateApiChatOffer(conv: conv);
@@ -194,6 +199,20 @@ Future<void> setMediaAutoDownload({required AutoDownloadPolicy policy}) =>
 
 Future<void> retry({required String conv, required String msg}) =>
     RustLib.instance.api.crateApiChatRetry(conv: conv, msg: msg);
+
+/// Set, replace, or remove (`emoji == ""`) this device's emoji reaction on a
+/// message (see `app_core::react`).
+Future<void> react({
+  required String conv,
+  required String from,
+  required String msg,
+  required String emoji,
+}) => RustLib.instance.api.crateApiChatReact(
+  conv: conv,
+  from: from,
+  msg: msg,
+  emoji: emoji,
+);
 
 /// Remove a message from this device's local history (see
 /// `app_core::delete_message`).
@@ -646,6 +665,22 @@ Future<List<String>> vaultWipeDir({
   dataDir: dataDir,
 );
 
+Future<void> setPushRegistration({
+  required String pushUrl,
+  required String authToken,
+}) => RustLib.instance.api.crateApiChatSetPushRegistration(
+  pushUrl: pushUrl,
+  authToken: authToken,
+);
+
+Future<void> clearPushRegistration() =>
+    RustLib.instance.api.crateApiChatClearPushRegistration();
+
+Future<void> setQuicSuspended({required bool suspended}) =>
+    RustLib.instance.api.crateApiChatSetQuicSuspended(suspended: suspended);
+
+Future<bool> pushSynced() => RustLib.instance.api.crateApiChatPushSynced();
+
 /// A failure: its kind, for the UI to say plainly, and its full text (see
 /// `app_core::error_kind`).
 class AppError implements FrbException {
@@ -792,6 +827,15 @@ class Conversation {
 
   /// Current mailboxes serving this conversation, in priority order (32-hex node IDs).
   final List<String> mailboxes;
+
+  /// Active listed mailboxes not yet confirmed by a `Stored` ack (admin only on
+  /// open conversations; empty otherwise; 32-hex node IDs).
+  final List<String> unconfirmedMailboxes;
+
+  /// Mailboxes automatically removed after refusing `Join` as full until
+  /// dismissed or re-added (admin only on open conversations; empty otherwise;
+  /// 32-hex node IDs).
+  final List<String> fullRefusedMailboxes;
   final List<String> members;
   final List<MemberInfo> memberInfo;
   final bool closed;
@@ -836,6 +880,8 @@ class Conversation {
     required this.isAdmin,
     required this.hasMailbox,
     required this.mailboxes,
+    required this.unconfirmedMailboxes,
+    required this.fullRefusedMailboxes,
     required this.members,
     required this.memberInfo,
     required this.closed,
@@ -864,6 +910,8 @@ class Conversation {
       isAdmin.hashCode ^
       hasMailbox.hashCode ^
       mailboxes.hashCode ^
+      unconfirmedMailboxes.hashCode ^
+      fullRefusedMailboxes.hashCode ^
       members.hashCode ^
       memberInfo.hashCode ^
       closed.hashCode ^
@@ -894,6 +942,8 @@ class Conversation {
           isAdmin == other.isAdmin &&
           hasMailbox == other.hasMailbox &&
           mailboxes == other.mailboxes &&
+          unconfirmedMailboxes == other.unconfirmedMailboxes &&
+          fullRefusedMailboxes == other.fullRefusedMailboxes &&
           members == other.members &&
           memberInfo == other.memberInfo &&
           closed == other.closed &&
@@ -1315,6 +1365,9 @@ class Message {
   /// Non-null for quiet system dividers (e.g. `"moved"` at a re-home boundary).
   final String? systemDivider;
 
+  /// Active emoji reactions on this message, ordered chronologically by receipt.
+  final List<Reaction> reactions;
+
   const Message({
     required this.from,
     required this.mine,
@@ -1327,6 +1380,7 @@ class Message {
     this.meta,
     required this.originTag,
     this.systemDivider,
+    required this.reactions,
   });
 
   @override
@@ -1341,7 +1395,8 @@ class Message {
       attempts.hashCode ^
       meta.hashCode ^
       originTag.hashCode ^
-      systemDivider.hashCode;
+      systemDivider.hashCode ^
+      reactions.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1358,7 +1413,8 @@ class Message {
           attempts == other.attempts &&
           meta == other.meta &&
           originTag == other.originTag &&
-          systemDivider == other.systemDivider;
+          systemDivider == other.systemDivider &&
+          reactions == other.reactions;
 }
 
 /// How an incoming message reached this device: `live` or `mailbox`.
@@ -1597,6 +1653,34 @@ class RadioState {
           neighbors == other.neighbors &&
           collisions == other.collisions &&
           lastError == other.lastError;
+}
+
+class Reaction {
+  final String from;
+  final bool mine;
+  final String emoji;
+  final PlatformInt64 atS;
+
+  const Reaction({
+    required this.from,
+    required this.mine,
+    required this.emoji,
+    required this.atS,
+  });
+
+  @override
+  int get hashCode =>
+      from.hashCode ^ mine.hashCode ^ emoji.hashCode ^ atS.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is Reaction &&
+          runtimeType == other.runtimeType &&
+          from == other.from &&
+          mine == other.mine &&
+          emoji == other.emoji &&
+          atS == other.atS;
 }
 
 /// Result of restoring an encrypted `.tycus` identity backup (see
